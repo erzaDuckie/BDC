@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+from datetime import timedelta
 from hmac import compare_digest
 from uuid import UUID
 
@@ -20,6 +21,8 @@ NICK_LINE = re.compile(
     re.IGNORECASE,
 )
 GAMECP_HOST_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.gamecp\.net")
+HISTORY_LOOKBACK = timedelta(hours=24)
+HISTORY_POLL_SECONDS = 300
 
 
 def parse_nickname(content):
@@ -69,6 +72,7 @@ class NicknameBot(discord.Client):
         super().__init__(intents=intents)
         self.queue = queue
         self.channels = channels
+        self.history_checked_at = {}
 
     async def on_ready(self):
         log.info("Discord siap. Routing channel: %s", self.channels)
@@ -88,16 +92,58 @@ class NicknameBot(discord.Client):
                 log.warning("Channel %s %s perlu izin %s", package.upper(), channel_id, ", ".join(missing))
 
     async def on_message(self, message):
+        self.enqueue_message(message, source="live")
+
+    def enqueue_message(self, message, *, source):
         package = self.channels.get(message.channel.id)
         if not package or message.author.bot or message.webhook_id:
-            return
+            return False
         nick = parse_nickname(message.content)
-        if nick:
-            queued = self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id))
-            if queued:
-                job_id, created = queued
-                log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s",
-                    package.upper(), "baru" if created else "digabung", nick, job_id, message.channel.id, message.id)
+        if not nick:
+            return False
+        queued = self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id))
+        if not queued:
+            return False
+        job_id, created = queued
+        log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s sumber=%s",
+            package.upper(), "baru" if created else "digabung", nick, job_id, message.channel.id, message.id, source)
+        return True
+
+    async def scan_recent_history(self):
+        for channel_id, package in self.channels.items():
+            started_at = discord.utils.utcnow()
+            cutoff = started_at - HISTORY_LOOKBACK
+            previous = self.history_checked_at.get(channel_id)
+            # Keep a small overlap so Discord snowflake timestamp boundaries never lose a message.
+            after = max(cutoff, previous - timedelta(seconds=1)) if previous is not None else cutoff
+            channel = self.get_channel(channel_id)
+            if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                member = channel.guild.me
+                if member is not None and not channel.permissions_for(member).read_message_history:
+                    log.warning("Riwayat %s channel=%s perlu izin Read Message History", package.upper(), channel_id)
+                    continue
+            history = self.get_partial_messageable(channel_id)
+            scanned = added = 0
+            try:
+                async for message in history.history(limit=None, after=after, before=started_at, oldest_first=True):
+                    scanned += 1
+                    if message.reactions:
+                        continue
+                    added += self.enqueue_message(message, source="riwayat")
+            except (discord.HTTPException, ClientError, TimeoutError) as exc:
+                status = getattr(exc, "status", None)
+                log.warning("Riwayat %s channel=%s gagal dibaca (%s), akan dicoba lagi", package.upper(), channel_id,
+                    f"HTTP {status}" if status else type(exc).__name__)
+                continue
+            self.history_checked_at[channel_id] = started_at
+            if previous is None or added:
+                log.info("Riwayat %s channel=%s dibaca=%s masuk=%s", package.upper(), channel_id, scanned, added)
+
+    async def history_loop(self):
+        while True:
+            await self.wait_until_ready()
+            await self.scan_recent_history()
+            await asyncio.sleep(HISTORY_POLL_SECONDS)
 
 
 async def deliver_reactions(client, queue):
@@ -182,10 +228,12 @@ async def main():
         try:
             async with asyncio.TaskGroup() as group:
                 reactions = group.create_task(reaction_loop(client, queue))
+                history = group.create_task(client.history_loop())
                 try:
                     await client.start(discord_token)
                 finally:
                     reactions.cancel()
+                    history.cancel()
         finally:
             await runner.cleanup()
 
