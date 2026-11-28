@@ -1,0 +1,182 @@
+import argparse
+import os
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+
+CLAIM_SECONDS = 120
+PROCESS_SECONDS = 600
+REACTIONS = {"success": "✅", "already": "✅", "failed": "❌", "not_req": "❌"}
+
+
+def database_path():
+    volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+    if os.environ.get("RAILWAY_ENVIRONMENT_ID") and not volume:
+        raise RuntimeError("Pasang Railway Volume pada /data sebelum deploy.")
+    return Path(volume or os.environ.get("DATA_DIR", "data")) / "queue.sqlite3"
+
+
+class Queue:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self.connect()) as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY,
+                    package TEXT NOT NULL DEFAULT 'medium',
+                    nick TEXT NOT NULL,
+                    nick_key TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    claim_token TEXT UNIQUE,
+                    deadline INTEGER,
+                    result TEXT,
+                    detail TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    channel_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id),
+                    reaction_due INTEGER NOT NULL DEFAULT 0
+                );
+            """)
+        with self.transaction() as db:
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}
+            if "package" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN package TEXT NOT NULL DEFAULT 'medium'")
+            db.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS active_package_nickname ON jobs(package, nick_key)
+                    WHERE state IN ('pending', 'reserved', 'processing', 'review')
+            """)
+            db.execute("DROP INDEX IF EXISTS active_nickname")
+
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=2)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        return db
+
+    @contextmanager
+    def transaction(self):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def enqueue(self, package, nick, channel_id, message_id, user_id):
+        key = nick.casefold()
+        with self.transaction() as db:
+            if db.execute("SELECT 1 FROM messages WHERE id = ?", (message_id,)).fetchone():
+                return
+            job = db.execute("""
+                SELECT id FROM jobs WHERE package = ? AND nick_key = ?
+                    AND state IN ('pending', 'reserved', 'processing', 'review')
+            """, (package, key)).fetchone()
+            job_id = job["id"] if job else db.execute(
+                "INSERT INTO jobs (package, nick, nick_key) VALUES (?, ?, ?)", (package, nick, key)
+            ).lastrowid
+            db.execute("""
+                INSERT INTO messages (id, channel_id, user_id, job_id) VALUES (?, ?, ?, ?)
+            """, (message_id, channel_id, user_id, job_id))
+
+    @staticmethod
+    def expire(db, now):
+        db.execute("""
+            UPDATE jobs SET state = 'pending', claim_token = NULL, deadline = NULL
+            WHERE state = 'reserved' AND deadline <= ?
+        """, (now,))
+        db.execute("""
+            UPDATE jobs SET state = 'review', detail = 'Laporan GameCP belum diterima', deadline = NULL
+            WHERE state = 'processing' AND deadline <= ?
+        """, (now,))
+
+    def take(self, package, token):
+        now = int(time.time())
+        with self.transaction() as db:
+            self.expire(db, now)
+            job = db.execute("SELECT id, nick, state, package FROM jobs WHERE claim_token = ?", (token,)).fetchone()
+            if job and job["package"] != package:
+                return None, 0
+            if job is None:
+                job = db.execute("""
+                    UPDATE jobs SET state = 'reserved', claim_token = ?, deadline = ?
+                    WHERE id = (SELECT id FROM jobs WHERE package = ? AND state = 'pending' ORDER BY id LIMIT 1)
+                    RETURNING id, nick, state, package
+                """, (token, now + CLAIM_SECONDS, package)).fetchone()
+            queued = db.execute("SELECT COUNT(*) FROM jobs WHERE package = ? AND state = 'pending'", (package,)).fetchone()[0]
+            return dict(job) if job else None, queued
+
+    def start(self, package, job_id, token):
+        now = int(time.time())
+        with self.transaction() as db:
+            self.expire(db, now)
+            job = db.execute("""
+                UPDATE jobs SET state = 'processing', deadline = ?
+                WHERE package = ? AND id = ? AND claim_token = ? AND state IN ('reserved', 'processing')
+                RETURNING id
+            """, (now + PROCESS_SECONDS, package, job_id, token)).fetchone()
+            return job is not None
+
+    def finish(self, package, job_id, token, result, detail):
+        with self.transaction() as db:
+            job = db.execute("""
+                SELECT state, result FROM jobs WHERE package = ? AND id = ? AND claim_token = ?
+            """, (package, job_id, token)).fetchone()
+            if job is None:
+                return False
+            if job["state"] == "done":
+                return job["result"] == result
+            if job["state"] not in ("processing", "review"):
+                return False
+            state = "review" if result == "review" else "done"
+            db.execute("""
+                UPDATE jobs SET state = ?, result = ?, detail = ?, deadline = NULL WHERE id = ?
+            """, (state, result, detail, job_id))
+            return True
+
+    def due_reactions(self):
+        now = int(time.time())
+        with self.transaction() as db:
+            self.expire(db, now)
+            return db.execute("""
+                SELECT messages.id, channel_id, result FROM messages JOIN jobs ON jobs.id = job_id
+                WHERE state = 'done' AND reaction_due BETWEEN 0 AND ?
+                ORDER BY reaction_due, messages.id LIMIT 25
+            """, (now,)).fetchall()
+
+    def mark_reaction(self, message_id, retry=False):
+        with self.transaction() as db:
+            db.execute("UPDATE messages SET reaction_due = ? WHERE id = ?", (
+                int(time.time()) + 60 if retry else -1, message_id,
+            ))
+
+    def needs_review(self):
+        with self.transaction() as db:
+            self.expire(db, int(time.time()))
+            return db.execute("SELECT id, package, nick, detail FROM jobs WHERE state = 'review' ORDER BY id").fetchall()
+
+    def resolve(self, job_id, result):
+        with self.transaction() as db:
+            return db.execute("""
+                UPDATE jobs SET state = 'done', result = ?, detail = 'Dikonfirmasi admin'
+                WHERE id = ? AND state = 'review' RETURNING id
+            """, (result, job_id)).fetchone() is not None
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Periksa hasil GameCP yang belum pasti.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("review")
+    resolve = commands.add_parser("resolve")
+    resolve.add_argument("job_id", type=int)
+    resolve.add_argument("result", choices=("success", "failed"))
+    args = parser.parse_args()
+    queue = Queue(database_path())
+    if args.command == "review":
+        for row in queue.needs_review():
+            print(row["id"], row["package"].upper(), row["nick"], row["detail"], sep="\t")
+    elif not queue.resolve(args.job_id, args.result):
+        parser.exit(1, "Request tidak ditemukan atau sudah diselesaikan.\n")
