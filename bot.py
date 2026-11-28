@@ -72,6 +72,20 @@ class NicknameBot(discord.Client):
 
     async def on_ready(self):
         log.info("Discord siap. Routing channel: %s", self.channels)
+        for channel_id, package in self.channels.items():
+            channel = self.get_channel(channel_id)
+            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                log.warning("Channel %s %s belum terlihat oleh bot. Cek ID channel dan izin View Channel.",
+                    package.upper(), channel_id)
+                continue
+            member = channel.guild.me
+            if member is None:
+                continue
+            permissions = channel.permissions_for(member)
+            missing = [name for name in ("view_channel", "read_message_history", "add_reactions")
+                if not getattr(permissions, name)]
+            if missing:
+                log.warning("Channel %s %s perlu izin %s", package.upper(), channel_id, ", ".join(missing))
 
     async def on_message(self, message):
         package = self.channels.get(message.channel.id)
@@ -79,7 +93,11 @@ class NicknameBot(discord.Client):
             return
         nick = parse_nickname(message.content)
         if nick:
-            self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id))
+            queued = self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id))
+            if queued:
+                job_id, created = queued
+                log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s",
+                    package.upper(), "baru" if created else "digabung", nick, job_id, message.channel.id, message.id)
 
 
 async def deliver_reactions(client, queue):
