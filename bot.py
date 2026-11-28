@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import sys
 from datetime import timedelta
 from hmac import compare_digest
 from uuid import UUID
@@ -14,6 +15,7 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
+BOT_VERSION = "1.1.0"
 NICK_LINE = re.compile(
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -63,8 +65,19 @@ def high_selections(raw):
     return {key.strip(): value.strip() for key, value in selections.items()}
 
 
+def parse_admin_ids(raw):
+    ids = set()
+    for value in raw.split(","):
+        value = value.strip()
+        if value:
+            if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) == 0:
+                raise ValueError("ADMIN_IDS harus berisi kumpulan ID Discord yang dipisah koma.")
+            ids.add(int(value))
+    return ids
+
+
 class NicknameBot(discord.Client):
-    def __init__(self, queue, channels):
+    def __init__(self, queue, channels, admin_ids=()):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.guild_messages = True
@@ -72,6 +85,7 @@ class NicknameBot(discord.Client):
         super().__init__(intents=intents)
         self.queue = queue
         self.channels = channels
+        self.admin_ids = frozenset(admin_ids)
         self.history_checked_at = {}
 
     async def on_ready(self):
@@ -92,7 +106,34 @@ class NicknameBot(discord.Client):
                 log.warning("Channel %s %s perlu izin %s", package.upper(), channel_id, ", ".join(missing))
 
     async def on_message(self, message):
+        if message.channel.id not in self.channels or message.author.bot or message.webhook_id:
+            return
+        parts = message.content.split(maxsplit=1)
+        if parts and parts[0].lower() == "!resetclaims":
+            if message.author.id in self.admin_ids:
+                await self.handle_claim_reset(message, parts[1].strip() if len(parts) > 1 else "")
+            else:
+                log.warning("Reset klaim ditolak user_id=%s channel_id=%s", message.author.id, message.channel.id)
+            return
         self.enqueue_message(message, source="live")
+
+    async def handle_claim_reset(self, message, target):
+        user_id = None
+        if target.lower() not in ("", "all"):
+            match = re.fullmatch(r"(?:<@!?([0-9]{1,20})>|([0-9]{1,20}))", target)
+            if match:
+                user_id = int(match.group(1) or match.group(2))
+        valid = target.lower() in ("", "all") or bool(user_id)
+        if valid:
+            reset_count = self.queue.reset_claims(str(message.id), str(user_id) if user_id else None)
+            if reset_count is not None:
+                log.info("Reset klaim admin_id=%s target=%s catatan=%s", message.author.id, user_id or "semua", reset_count)
+        else:
+            log.warning("Format reset klaim tidak valid admin_id=%s message_id=%s", message.author.id, message.id)
+        try:
+            await message.add_reaction(REACTIONS["success" if valid else "failed"])
+        except (discord.HTTPException, ClientError, TimeoutError) as exc:
+            log.warning("Reaksi command reset gagal message_id=%s (%s)", message.id, type(exc).__name__)
 
     def enqueue_message(self, message, *, source):
         package = self.channels.get(message.channel.id)
@@ -104,10 +145,10 @@ class NicknameBot(discord.Client):
         queued = self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id))
         if not queued:
             return False
-        job_id, created = queued
+        job_id, status = queued
         log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s sumber=%s",
-            package.upper(), "baru" if created else "digabung", nick, job_id, message.channel.id, message.id, source)
-        return True
+            package.upper(), status, nick, job_id, message.channel.id, message.id, source)
+        return status != "ditolak karena kuota"
 
     async def scan_recent_history(self):
         for channel_id, package in self.channels.items():
@@ -150,14 +191,18 @@ async def deliver_reactions(client, queue):
     for item in queue.due_reactions():
         message_id = item["id"]
         message = client.get_partial_messageable(int(item["channel_id"])).get_partial_message(int(message_id))
+        emoji = REACTIONS[item["result"]]
         try:
-            await message.add_reaction(REACTIONS[item["result"]])
+            await message.add_reaction(emoji)
         except discord.NotFound:
             log.info("Pesan %s sudah tidak tersedia", message_id)
         except (discord.HTTPException, ClientError, TimeoutError) as exc:
             log.warning("Reaksi untuk %s gagal (%s), akan dicoba lagi", message_id, type(exc).__name__)
             queue.mark_reaction(message_id, retry=True)
             continue
+        else:
+            log.info("Reaksi %s %s hasil=%s job_id=%s channel_id=%s message_id=%s", item["package"].upper(), emoji,
+                item["result"], item["job_id"], item["channel_id"], message_id)
         queue.mark_reaction(message_id)
 
 
@@ -171,7 +216,7 @@ async def reaction_loop(client, queue):
 def create_app(queue, secret, gamecp_host, discord_ready, high_items=None):
     async def health(_request):
         ready = discord_ready()
-        return web.json_response({"discord_ready": ready}, status=200 if ready else 503)
+        return web.json_response({"discord_ready": ready, "bot_version": BOT_VERSION}, status=200 if ready else 503)
 
     async def package_queue(request):
         if not compare_digest(request.headers.get("X-GCP-Token", "").encode(), secret.encode()):
@@ -196,11 +241,15 @@ def create_app(queue, secret, gamecp_host, discord_ready, high_items=None):
             return web.json_response({"job": job, "queued": queued})
         if action == "start":
             ok = queue.start(package, job_id, token)
+            if ok:
+                log.info("GCP Auto mulai %s job_id=%s", package.upper(), job_id)
         else:
             result, detail = data.get("result"), data.get("detail", "")
             if not isinstance(result, str) or result not in (*REACTIONS, "review") or not isinstance(detail, str):
                 return web.json_response({"error": "Invalid result"}, status=400)
             ok = queue.finish(package, job_id, token, result, detail[:300])
+            if ok:
+                log.info("Hasil GCP Auto %s job_id=%s status=%s", package.upper(), job_id, result)
         return web.json_response({"ok": ok}, status=200 if ok else 409)
 
     app = web.Application(client_max_size=8192)
@@ -213,6 +262,8 @@ async def main():
     discord_token = os.environ["DISCORD_TOKEN"].strip()
     queue_secret = os.environ["GCP_QUEUE_SECRET"].strip()
     channels = package_channels(os.environ)
+    admin_ids = parse_admin_ids(os.environ.get("ADMIN_IDS", ""))
+    max_claims = int(os.environ.get("MAX_CLAIM", "1").strip() or "1")
     high_items = high_selections(os.environ.get("HIGH_ITEM_SELECTIONS", ""))
     gamecp_host = os.environ["GAMECP_HOST"].strip().lower()
     if not discord_token or len(queue_secret) < 32:
@@ -220,8 +271,10 @@ async def main():
     if not GAMECP_HOST_PATTERN.fullmatch(gamecp_host):
         raise ValueError("GAMECP_HOST harus nama server RZR seperti server.gamecp.net.")
 
-    queue = Queue(database_path())
-    async with NicknameBot(queue, channels) as client:
+    queue = Queue(database_path(), max_claims=max_claims)
+    log.info("Bot v%s commit=%s max_claim=%s admin=%s", BOT_VERSION,
+        (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "lokal")[:12], max_claims, len(admin_ids))
+    async with NicknameBot(queue, channels, admin_ids) as client:
         runner = web.AppRunner(create_app(queue, queue_secret, gamecp_host, client.is_ready, high_items), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "5678"))).start()
@@ -239,5 +292,5 @@ async def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
     asyncio.run(main())

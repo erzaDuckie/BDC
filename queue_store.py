@@ -19,8 +19,11 @@ def database_path():
 
 
 class Queue:
-    def __init__(self, path):
+    def __init__(self, path, max_claims=1):
+        if max_claims < 1:
+            raise ValueError("MAX_CLAIM harus bilangan minimal 1.")
         self.path = Path(path)
+        self.max_claims = max_claims
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db:
             db.execute("PRAGMA journal_mode = WAL")
@@ -41,18 +44,24 @@ class Queue:
                     channel_id TEXT NOT NULL,
                     user_id TEXT NOT NULL,
                     job_id INTEGER NOT NULL REFERENCES jobs(id),
-                    reaction_due INTEGER NOT NULL DEFAULT 0
+                    reaction_due INTEGER NOT NULL DEFAULT 0,
+                    quota_reset INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS claim_resets (message_id TEXT PRIMARY KEY);
             """)
         with self.transaction() as db:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}
             if "package" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN package TEXT NOT NULL DEFAULT 'medium'")
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(messages)")}
+            if "quota_reset" not in columns:
+                db.execute("ALTER TABLE messages ADD COLUMN quota_reset INTEGER NOT NULL DEFAULT 0")
             db.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS active_package_nickname ON jobs(package, nick_key)
                     WHERE state IN ('pending', 'reserved', 'processing', 'review')
             """)
             db.execute("DROP INDEX IF EXISTS active_nickname")
+            db.execute("CREATE INDEX IF NOT EXISTS messages_by_user_job ON messages(user_id, job_id)")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=2)
@@ -75,12 +84,46 @@ class Queue:
                 SELECT id FROM jobs WHERE package = ? AND nick_key = ?
                     AND state IN ('pending', 'reserved', 'processing', 'review')
             """, (package, key)).fetchone()
-            job_id = job["id"] if job else db.execute(
-                "INSERT INTO jobs (package, nick, nick_key) VALUES (?, ?, ?)", (package, nick, key)
-            ).lastrowid
+            own_job = job and db.execute("SELECT 1 FROM messages WHERE user_id = ? AND job_id = ?",
+                (user_id, job["id"])).fetchone()
+            if own_job or self.used_claim_slots(db, user_id) < self.max_claims:
+                job_id = job["id"] if job else db.execute(
+                    "INSERT INTO jobs (package, nick, nick_key) VALUES (?, ?, ?)", (package, nick, key)
+                ).lastrowid
+                status = "digabung" if job else "baru"
+            else:
+                job_id = db.execute("""
+                    INSERT INTO jobs (package, nick, nick_key, state, result, detail)
+                    VALUES (?, ?, ?, 'done', 'failed', 'Batas klaim Discord tercapai')
+                """, (package, nick, key)).lastrowid
+                status = "ditolak karena kuota"
             db.execute("""
                 INSERT INTO messages (id, channel_id, user_id, job_id) VALUES (?, ?, ?, ?)
             """, (message_id, channel_id, user_id, job_id))
+            return job_id, status
+
+    @staticmethod
+    def used_claim_slots(db, user_id):
+        return db.execute("""
+            SELECT COUNT(DISTINCT messages.job_id) FROM messages JOIN jobs ON jobs.id = messages.job_id
+            WHERE messages.user_id = ? AND (
+                jobs.state IN ('pending', 'reserved', 'processing', 'review')
+                OR (jobs.state = 'done' AND jobs.result = 'success' AND messages.quota_reset = 0)
+            )
+        """, (user_id,)).fetchone()[0]
+
+    def reset_claims(self, message_id, user_id=None):
+        statement = """
+            UPDATE messages SET quota_reset = 1
+            WHERE quota_reset = 0 AND job_id IN (SELECT id FROM jobs WHERE state = 'done' AND result = 'success')
+        """
+        with self.transaction() as db:
+            added = db.execute("INSERT OR IGNORE INTO claim_resets (message_id) VALUES (?)", (message_id,))
+            if not added.rowcount:
+                return None
+            if user_id is not None:
+                return db.execute(statement + " AND user_id = ?", (user_id,)).rowcount
+            return db.execute(statement).rowcount
 
     @staticmethod
     def expire(db, now):
@@ -142,7 +185,7 @@ class Queue:
         with self.transaction() as db:
             self.expire(db, now)
             return db.execute("""
-                SELECT messages.id, channel_id, result FROM messages JOIN jobs ON jobs.id = job_id
+                SELECT messages.id, channel_id, job_id, package, result FROM messages JOIN jobs ON jobs.id = job_id
                 WHERE state = 'done' AND reaction_due BETWEEN 0 AND ?
                 ORDER BY reaction_due, messages.id LIMIT 25
             """, (now,)).fetchall()
