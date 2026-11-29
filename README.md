@@ -19,6 +19,8 @@ Admin menjalankan monitor HIGH, MEDIUM, atau keduanya pada GCP Auto Railway. Dua
    | `GCP_QUEUE_SECRET` | Secret acak minimal 32 karakter. Semua admin memasukkan nilai yang sama pada extension. |
    | `GAMECP_HOST` | Host RZR tujuan, misalnya `nama-server.gamecp.net`, tanpa `https://`. |
    | `HIGH_ITEM_SELECTIONS` | JSON object berisi pilihan item tetap untuk HIGH bila GameCP memiliki dropdown item. |
+   | `MAX_CLAIM` | Maksimal klaim per ID Discord, dihitung gabungan HIGH dan MEDIUM. Default `1`. |
+   | `ADMIN_IDS` | ID user Discord yang boleh mereset kuota, dipisah koma. Contoh `123456789012345678,234567890123456789`. |
 
    Pakai Developer Mode Discord untuk menyalin ID channel. Satu channel saja boleh disetel jika hanya satu paket yang dipakai. Jika sebelumnya sudah memakai `DISCORD_CHANNEL_ID`, bot masih membacanya sebagai MEDIUM selama `DISCORD_MEDIUM_CHANNEL_ID` kosong. Antrean MEDIUM lama otomatis ikut dibaca setelah upgrade.
 
@@ -40,6 +42,18 @@ Railway Free punya kredit bulanan. Bila kredit habis, service berhenti sampai si
 2. Login ke GameCP di browser tersebut. Di Settings extension, isi **Queue Secret** dari `GCP_QUEUE_SECRET`, **Server URL** dari Railway, dan **Domain GameCP** yang sama dengan `GAMECP_HOST`.
 3. Tekan **START** pada monitor **HIGH** atau **MEDIUM** sesuai paket yang mau diproses. Monitor tetap diaktifkan setelah browser dibuka lagi sampai admin menekan **STOP**. Saat semua browser admin ditutup, bot tetap menyimpan request di Railway dan menunggu monitor tersedia.
 4. Untuk uji pertama, kirim satu nickname tes di tiap channel yang dipakai. Cek log extension, paket yang diproses, dan emoji di pesan Discord. Setelah itu, nyalakan monitor di dua browser admin sekaligus dan periksa mereka memproses request berbeda. Jika sudah menggunakan extension Railway versi sebelumnya, klik **Reload** pada kartunya di `chrome://extensions` setelah mengganti file dengan versi ini.
+
+Di Railway **Deployments → View Logs**, baris `Antrean MEDIUM baru` atau `Antrean HIGH baru` mengonfirmasi nickname sudah masuk. `digabung` berarti pesan dikaitkan ke pekerjaan dengan nickname yang sama yang masih aktif. Bot mulai membaca pesan baru setelah terhubung ke Discord.
+
+Saat startup, bot juga membaca **24 jam terakhir** di setiap channel yang disetel. Pemindaian riwayat melewati pesan yang sudah punya emoji reaksi apa pun dari siapa pun. Pesan tanpa reaksi dengan format nickname valid masuk ke paket sesuai channel. Pesan yang sudah tersimpan di database tidak dibuat ulang, termasuk saat reaksi hasilnya belum terkirim. Setiap 5 menit, bot memeriksa pesan setelah pemindaian terakhir. Pesan baru tetap masuk saat diterima. Cek ringkasan `Riwayat MEDIUM` atau `Riwayat HIGH` di Railway Logs.
+
+Saat GCP Auto bekerja, Railway Logs mencatat `GCP Auto mulai`, `Hasil GCP Auto`, dan `Reaksi` saat emoji sudah dipasang di Discord. Setelah memilih **Deploy Latest Commit**, cek versi bot dari `bot_version` pada `/health` dan commit pada log startup.
+
+## Kuota klaim dan reset admin
+
+Satu pekerjaan aktif langsung memakai satu slot agar satu akun tidak bisa menumpuk request. Insert yang sukses memakai slot sampai direset. Kegagalan dan hasil paket sudah pernah diterima membebaskan slot. User yang sudah mencapai batas mendapat ❌ pada pesan aslinya.
+
+Jalankan `!resetclaims` untuk mengosongkan kuota klaim sukses semua user, atau `!resetclaims 123456789012345678` / `!resetclaims @user` untuk satu user. Gunakan command di channel HIGH atau MEDIUM dari akun yang ada di `ADMIN_IDS`. Bot memberi ✅ pada pesan command yang valid. Request yang sedang berjalan tetap memakai slot, dan reset tidak memproses ulang pesan lama.
 
 ## Hasil GameCP yang perlu dicek GM
 
