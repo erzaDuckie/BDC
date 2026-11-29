@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sys
+from collections import Counter
 from datetime import timedelta
 from hmac import compare_digest
 from uuid import UUID
@@ -15,7 +16,7 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.1.0"
+BOT_VERSION = "1.1.1"
 NICK_LINE = re.compile(
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -138,17 +139,21 @@ class NicknameBot(discord.Client):
     def enqueue_message(self, message, *, source):
         package = self.channels.get(message.channel.id)
         if not package or message.author.bot or message.webhook_id:
-            return False
+            return "bot atau webhook"
+        if not message.content.strip():
+            return "konten kosong"
         nick = parse_nickname(message.content)
         if not nick:
-            return False
-        queued = self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id))
+            return "format lain"
+        queued = self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id),
+            from_history=source == "riwayat")
         if not queued:
-            return False
+            return "sudah tercatat"
         job_id, status = queued
-        log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s sumber=%s",
-            package.upper(), status, nick, job_id, message.channel.id, message.id, source)
-        return status != "ditolak karena kuota"
+        if status != "sudah tercatat":
+            log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s sumber=%s",
+                package.upper(), status, nick, job_id, message.channel.id, message.id, source)
+        return status
 
     async def scan_recent_history(self):
         for channel_id, package in self.channels.items():
@@ -164,21 +169,26 @@ class NicknameBot(discord.Client):
                     log.warning("Riwayat %s channel=%s perlu izin Read Message History", package.upper(), channel_id)
                     continue
             history = self.get_partial_messageable(channel_id)
-            scanned = added = 0
+            outcomes = Counter()
             try:
                 async for message in history.history(limit=None, after=after, before=started_at, oldest_first=True):
-                    scanned += 1
-                    if message.reactions:
-                        continue
-                    added += self.enqueue_message(message, source="riwayat")
+                    outcome = "sudah bereaksi" if message.reactions else self.enqueue_message(message, source="riwayat")
+                    outcomes[outcome] += 1
             except (discord.HTTPException, ClientError, TimeoutError) as exc:
                 status = getattr(exc, "status", None)
                 log.warning("Riwayat %s channel=%s gagal dibaca (%s), akan dicoba lagi", package.upper(), channel_id,
                     f"HTTP {status}" if status else type(exc).__name__)
                 continue
             self.history_checked_at[channel_id] = started_at
-            if previous is None or added:
-                log.info("Riwayat %s channel=%s dibaca=%s masuk=%s", package.upper(), channel_id, scanned, added)
+            if previous is None or outcomes:
+                active = self.queue.active_counts(package)
+                log.info("Riwayat %s channel=%s dibaca=%s masuk=%s bereaksi=%s tercatat=%s kuota=%s "
+                    "konten_kosong=%s format_lain=%s bot_webhook=%s reaksi_dijadwalkan_ulang=%s antre=%s dikerjakan=%s review=%s",
+                    package.upper(), channel_id, sum(outcomes.values()), outcomes["baru"] + outcomes["digabung"],
+                    outcomes["sudah bereaksi"], outcomes["sudah tercatat"], outcomes["ditolak karena kuota"],
+                    outcomes["konten kosong"], outcomes["format lain"], outcomes["bot atau webhook"],
+                    outcomes["reaksi dijadwalkan ulang"], active.get("pending", 0),
+                    active.get("reserved", 0) + active.get("processing", 0), active.get("review", 0))
 
     async def history_loop(self):
         while True:

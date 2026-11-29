@@ -75,11 +75,20 @@ class Queue:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def enqueue(self, package, nick, channel_id, message_id, user_id):
+    def enqueue(self, package, nick, channel_id, message_id, user_id, *, from_history=False):
         key = nick.casefold()
         with self.transaction() as db:
-            if db.execute("SELECT 1 FROM messages WHERE id = ?", (message_id,)).fetchone():
-                return
+            existing = db.execute("""
+                SELECT job_id, state, reaction_due FROM messages JOIN jobs ON jobs.id = messages.job_id
+                WHERE messages.id = ?
+            """, (message_id,)).fetchone()
+            if existing:
+                if not from_history:
+                    return
+                if existing["state"] == "done" and existing["reaction_due"] == -1:
+                    db.execute("UPDATE messages SET reaction_due = 0 WHERE id = ?", (message_id,))
+                    return existing["job_id"], "reaksi dijadwalkan ulang"
+                return existing["job_id"], "sudah tercatat"
             job = db.execute("""
                 SELECT id FROM jobs WHERE package = ? AND nick_key = ?
                     AND state IN ('pending', 'reserved', 'processing', 'review')
@@ -101,6 +110,14 @@ class Queue:
                 INSERT INTO messages (id, channel_id, user_id, job_id) VALUES (?, ?, ?, ?)
             """, (message_id, channel_id, user_id, job_id))
             return job_id, status
+
+    def active_counts(self, package):
+        with closing(self.connect()) as db:
+            return dict(db.execute("""
+                SELECT state, COUNT(*) FROM jobs
+                WHERE package = ? AND state IN ('pending', 'reserved', 'processing', 'review')
+                GROUP BY state
+            """, (package,)).fetchall())
 
     @staticmethod
     def used_claim_slots(db, user_id):
