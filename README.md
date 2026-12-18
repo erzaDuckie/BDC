@@ -1,13 +1,36 @@
 # Bot Discord HIGH dan MEDIUM untuk GCP Auto
 
-Bot membaca pesan baru di channel Discord HIGH dan MEDIUM. **ID channel menentukan paket RZR GameCP.** Pada kedua channel, player cukup mengirim nickname dengan format seperti `Nick : VANGUARD`, `Nick: VANGUARD`, `Nick VANGUARD`, `Nickname = VANGUARD`, atau `IGN - VANGUARD`. Label boleh berbeda kapitalisasi. Bot melewati chat biasa dan pesan yang memuat lebih dari satu nickname berbeda.
+Bot membaca pesan baru di channel Discord HIGH dan MEDIUM. **ID channel menentukan paket RZR GameCP.** Untuk MEDIUM, kirim `Nick : VANGUARD`, `Nick VANGUARD`, `Nickname = VANGUARD`, atau `IGN - VANGUARD`.
 
-Admin menjalankan monitor HIGH, MEDIUM, atau keduanya pada GCP Auto Railway. Dua atau tiga admin bisa menjalankan monitor bersamaan. Setiap pekerjaan dikunci di SQLite sebelum diproses. Beberapa pesan untuk nickname yang sama dalam satu paket selama pekerjaan masih aktif mengikuti satu hasil. Nickname yang sama bisa punya satu request di HIGH dan satu di MEDIUM. ✅ berarti GameCP mengonfirmasi insert atau paket sudah diterima. ❌ berarti hasilnya gagal atau syarat paket belum terpenuhi. Emoji dipasang pada pesan asli player setelah hasil tersimpan.
+## Format klaim HIGH Warden
+
+Kirim satu nickname per pesan di channel HIGH. Contoh pesan untuk pemain:
+
+```text
+Nick : erzaa
+Mask : ranger
+Booster : avo
+Shield : subshield
+Free Ramen 7Day
+Free Gene Atk/Deff/HP 3%
+```
+
+Empat baris pertama wajib dan boleh ditulis dalam urutan apa pun. Kapitalisasi dan spasi ekstra diterima. Dua baris bonus boleh disertakan sesuai kebiasaan pemain. Form Warden memasukkan Ramen 7 hari, Generator Attack dan Defense 3%, serta Generator HP Grade 3 sebagai item tetap.
+
+| Kolom | Pilihan yang bisa diketik |
+|---|---|
+| **Mask** | `warrior` / `wr`, `ranger`, `force` / `mage` untuk Bellato dan Cora, atau `launcher` / `LC` untuk Accretia |
+| **Booster** | `defense` / `def` atau `avoid` / `avo` |
+| **Shield** | `warrior` / `shield+7` untuk Celestial Shield +7/7 Favor, atau `ranger` / `sub` / `subshield` / `sub-shield` / `sub shield` / `shield avo` / `shield ranger` / `hindaran` untuk Celestial SubShield |
+
+Bot membalas pesan baru dengan petunjuk jika ada kolom yang salah atau belum diisi. Kirim ulang pesan yang sudah diperbaiki. Extension membaca race dari form karakter di GameCP dan hanya melakukan insert jika setiap pilihan cocok dengan satu opsi aktif.
+
+Admin menjalankan monitor HIGH, MEDIUM, atau keduanya pada GCP Auto Railway. Dua atau tiga admin bisa menjalankan monitor bersamaan. Setiap pekerjaan dikunci di SQLite sebelum diproses. Selama pekerjaan masih aktif, pesan untuk nickname dan paket yang sama mengikuti satu hasil jika pilihan itemnya sama. Jika pilihan HIGH berbeda, bot meminta pemain memeriksa klaim aktif bersama GM. ✅ berarti GameCP mengonfirmasi insert atau paket sudah diterima. ❌ berarti klaim ditolak, hasilnya gagal, atau syarat paket belum terpenuhi. Emoji dipasang pada pesan asli player setelah hasil tersimpan.
 
 ## Deploy dari GitHub ke Railway
 
 1. Upload **isi folder ini** ke root repo GitHub, termasuk `.python-version` dan `railway.toml`. Kalau folder ini berada di dalam repo yang lebih besar, atur **Root Directory** service ke `/nickname-bot` dan **Config File Path** ke `/nickname-bot/railway.toml`.
-2. Buat aplikasi bot di Discord Developer Portal. Aktifkan **Message Content Intent**. Invite bot ke server, lalu beri akses **View Channel**, **Read Message History**, dan **Add Reactions** pada setiap channel pengajuan.
+2. Buat aplikasi bot di Discord Developer Portal. Aktifkan **Message Content Intent**. Invite bot ke server, lalu beri akses **View Channel**, **Read Message History**, dan **Add Reactions** pada setiap channel pengajuan. Beri juga **Send Messages** di channel HIGH agar bot bisa membalas format yang perlu diperbaiki. Untuk pengajuan dalam thread, gunakan **Send Messages in Threads**.
 3. Di Railway, pilih **Deploy from GitHub repo**. Tambahkan **Volume** ke service bot, mount di `/data`, dan jalankan **satu replica**. Kalau deploy pertama terlanjur berjalan sebelum volume dipasang, redeploy setelah pemasangan volume.
 4. Masukkan variabel berikut di Railway. Buat secret baru, misalnya dengan `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Simpan token dan secret hanya di Railway dan pengaturan yang sesuai.
 
@@ -18,19 +41,13 @@ Admin menjalankan monitor HIGH, MEDIUM, atau keduanya pada GCP Auto Railway. Dua
    | `DISCORD_HIGH_CHANNEL_ID` | ID channel untuk paket HIGH. Gunakan ID yang berbeda dari MEDIUM. |
    | `GCP_QUEUE_SECRET` | Secret acak minimal 32 karakter. Semua admin memasukkan nilai yang sama pada extension. |
    | `GAMECP_HOST` | Host RZR tujuan, misalnya `nama-server.gamecp.net`, tanpa `https://`. |
-   | `HIGH_ITEM_SELECTIONS` | JSON object berisi pilihan item tetap untuk HIGH bila GameCP memiliki dropdown item. |
+   | `HIGH_ITEM_SELECTIONS` | Preset opsional untuk job HIGH lama yang sudah terlanjur masuk antrean sebelum bot 1.2.0. |
    | `MAX_CLAIM` | Maksimal klaim per ID Discord, dihitung gabungan HIGH dan MEDIUM. Default `1`. |
    | `ADMIN_IDS` | ID user Discord yang boleh mereset kuota, dipisah koma. Contoh `123456789012345678,234567890123456789`. |
 
    Pakai Developer Mode Discord untuk menyalin ID channel. Satu channel saja boleh disetel jika hanya satu paket yang dipakai. Jika sebelumnya sudah memakai `DISCORD_CHANNEL_ID`, bot masih membacanya sebagai MEDIUM selama `DISCORD_MEDIUM_CHANNEL_ID` kosong. Antrean MEDIUM lama otomatis ikut dibaca setelah upgrade.
 
-   Untuk HIGH dengan dropdown wajib, masukkan nama field dan label item yang dipilih GM persis seperti di GameCP. Contoh isi `HIGH_ITEM_SELECTIONS` berikut memakai label item ilustrasi. Pilih item sesuai paket aktif sebelum menyalakannya.
-
-   ```json
-   {"weapon[0]":"Excellent Soul Eater [3%]","weapon[1]":"Leon's Gun Blade"}
-   ```
-
-   Biarkan variabel tersebut kosong jika paket HIGH memakai reward tetap tanpa pilihan item. Extension menghentikan request sebelum insert bila dropdown wajib belum punya preset atau label preset tidak ditemukan di GameCP.
+   Klaim HIGH baru mengambil pilihan dari pesan Discord. Untuk antrean baru, biarkan `HIGH_ITEM_SELECTIONS` kosong atau `{}`.
 
 5. Buka **Settings → Networking → Public Networking → Generate Domain** untuk mendapatkan `https://nama-service.up.railway.app`. Railway memasok `PORT` secara otomatis. Buka `/health` pada domain tersebut dan cek `{"discord_ready":true}`.
 
@@ -38,14 +55,16 @@ Railway Free punya kredit bulanan. Bila kredit habis, service berhenti sampai si
 
 ## Setup GCP Auto untuk setiap admin
 
-1. Ambil folder [`gcp-auto-extension`](gcp-auto-extension) dari repo ini. Di `chrome://extensions`, aktifkan **Developer mode**, pilih **Load unpacked**, lalu pilih folder tersebut. Nama yang tampil **GCP Auto Railway**. Admin bisa mematikan monitor versi lama saat memakai salinan ini.
+1. Ambil folder [`gcp-auto-extension`](gcp-auto-extension) atau arsip [`GCPAUTO.zip`](gcp-auto-extension/GCPAUTO.zip) dari workspace. Di `chrome://extensions`, aktifkan **Developer mode**, pilih **Load unpacked**, lalu pilih folder extension. Nama yang tampil **GCP Auto Railway**. Gunakan bot **1.2.0** dan extension **1.4.0** untuk HIGH dengan pilihan per klaim.
 2. Login ke GameCP di browser tersebut. Di Settings extension, isi **Queue Secret** dari `GCP_QUEUE_SECRET`, **Server URL** dari Railway, dan **Domain GameCP** yang sama dengan `GAMECP_HOST`.
 3. Tekan **START** pada monitor **HIGH** atau **MEDIUM** sesuai paket yang mau diproses. Monitor tetap diaktifkan setelah browser dibuka lagi sampai admin menekan **STOP**. Saat semua browser admin ditutup, bot tetap menyimpan request di Railway dan menunggu monitor tersedia.
 4. Untuk uji pertama, kirim satu nickname tes di tiap channel yang dipakai. Cek log extension, paket yang diproses, dan emoji di pesan Discord. Setelah itu, nyalakan monitor di dua browser admin sekaligus dan periksa mereka memproses request berbeda. Jika sudah menggunakan extension Railway versi sebelumnya, klik **Reload** pada kartunya di `chrome://extensions` setelah mengganti file dengan versi ini.
 
 Di Railway **Deployments → View Logs**, baris `Antrean MEDIUM baru` atau `Antrean HIGH baru` mengonfirmasi nickname sudah masuk. `digabung` berarti pesan dikaitkan ke pekerjaan dengan nickname yang sama yang masih aktif. Bot mulai membaca pesan baru setelah terhubung ke Discord.
 
-Saat startup, bot juga membaca **24 jam terakhir** di setiap channel yang disetel. Pemindaian riwayat melewati pesan yang sudah punya emoji reaksi apa pun dari siapa pun. Pesan tanpa reaksi dengan format nickname valid masuk ke paket sesuai channel. Pesan yang sudah tersimpan di database tidak dibuat ulang, termasuk saat reaksi hasilnya belum terkirim. Setiap 5 menit, bot memeriksa pesan setelah pemindaian terakhir. Pesan baru tetap masuk saat diterima. Cek ringkasan `Riwayat MEDIUM` atau `Riwayat HIGH` di Railway Logs.
+Saat startup, bot juga membaca **24 jam terakhir** di setiap channel yang disetel. Pemindaian riwayat melewati pesan yang sudah punya emoji reaksi apa pun dari siapa pun. Pesan tanpa reaksi dengan format klaim yang valid masuk ke paket sesuai channel. Jika pesan sudah punya hasil di database dan reaksinya hilang, bot menjadwalkan ulang reaksinya. Setiap 5 menit, bot memeriksa pesan setelah pemindaian terakhir. Pesan baru tetap masuk saat diterima.
+
+Cek ringkasan `Riwayat MEDIUM` atau `Riwayat HIGH` di Railway Logs. `dibaca` adalah jumlah pesan yang diperiksa, `masuk` adalah jumlah pesan baru yang dikaitkan ke pekerjaan, dan `antre` adalah jumlah pekerjaan yang menunggu GCP Auto. `tercatat` menunjukkan pesan sudah ada di database. `bereaksi`, `kuota`, `konten_kosong`, `format_lain`, dan `bot_webhook` menunjukkan alasan lainnya.
 
 Saat GCP Auto bekerja, Railway Logs mencatat `GCP Auto mulai`, `Hasil GCP Auto`, dan `Reaksi` saat emoji sudah dipasang di Discord. Setelah memilih **Deploy Latest Commit**, cek versi bot dari `bot_version` pada `/health` dan commit pada log startup.
 
