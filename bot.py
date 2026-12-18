@@ -16,7 +16,7 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.2.1"
+BOT_VERSION = "1.2.2"
 NICK_LINE = re.compile(
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -28,8 +28,8 @@ HIGH_CHOICE_ALIASES = {
     "mask": {"warrior": "warrior", "wr": "warrior", "ranger": "ranger", "force": "force",
         "mage": "force", "launcher": "launcher", "lc": "launcher"},
     "booster": {"defense": "defense", "def": "defense", "deff": "defense", "avoid": "avoid", "avo": "avoid"},
-    "shield": {"warrior": "warrior", "shield+7": "warrior", "ranger": "ranger", "sub": "ranger",
-        "subshield": "ranger", "shieldavo": "ranger", "shieldranger": "ranger", "hindaran": "ranger"},
+    "shield": {"warrior": "warrior", "shield": "warrior", "shield+7": "warrior", "ranger": "ranger",
+        "sub": "ranger", "subshield": "ranger", "shieldavo": "ranger", "shieldranger": "ranger", "hindaran": "ranger"},
 }
 HIGH_CLAIM_EXAMPLE = "Nick : NamaKarakter\nMask : ranger\nBooster : avo\nShield : sub"
 GAMECP_HOST_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.gamecp\.net")
