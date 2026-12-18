@@ -16,20 +16,26 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.2.2"
-NICK_LINE = re.compile(
+BOT_VERSION = "1.2.6"
+NICK_PREFIX = (
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
-    r"(?:[ \t]*[:=：–—-][ \t]*|[ \t]+)([\w][\w.-]{0,31})",
-    re.IGNORECASE,
+    r"(?:[ \t]*[:=：–—-][ \t]*|[ \t]+)"
 )
-HIGH_CHOICE_LINE = re.compile(r"(mask|booster|shield)\s*[:=：]\s*(.*)", re.IGNORECASE)
+NICK_LINE = re.compile(NICK_PREFIX + r"([\w][\w.-]{0,31})", re.IGNORECASE)
+HIGH_NICK_LINE = re.compile(NICK_PREFIX + r"([\w][\w.!?-]{0,31})", re.IGNORECASE)
+HIGH_CHOICE_LINE = re.compile(r"(mask|booster|boster|shield)\s*[:=：]\s*(.*)", re.IGNORECASE)
 HIGH_CHOICE_ALIASES = {
     "mask": {"warrior": "warrior", "wr": "warrior", "ranger": "ranger", "force": "force",
-        "mage": "force", "launcher": "launcher", "lc": "launcher"},
-    "booster": {"defense": "defense", "def": "defense", "deff": "defense", "avoid": "avoid", "avo": "avoid"},
-    "shield": {"warrior": "warrior", "shield": "warrior", "shield+7": "warrior", "ranger": "ranger",
-        "sub": "ranger", "subshield": "ranger", "shieldavo": "ranger", "shieldranger": "ranger", "hindaran": "ranger"},
+        "mage": "force", "masklubu+7(force)": "force", "launcher": "launcher", "lc": "launcher"},
+    "booster": {"defense": "defense", "def": "defense", "deff": "defense",
+        "avoid": "avoid", "avo": "avoid", "miss": "avoid", "hind": "avoid", "hindaran": "avoid",
+        "boostercelestial+7(avoid)": "avoid"},
+    "shield": {"warrior": "warrior", "shield": "warrior", "shield+7": "warrior",
+        "defense": "warrior", "def": "warrior", "deff": "warrior", "shielddefense": "warrior",
+        "shielddef": "warrior", "shielddeff": "warrior", "ranger": "ranger",
+        "sub": "ranger", "subshield": "ranger", "subshieldcelestial": "ranger", "shieldavo": "ranger",
+        "shieldranger": "ranger", "hindaran": "ranger"},
 }
 HIGH_CLAIM_EXAMPLE = "Nick : NamaKarakter\nMask : ranger\nBooster : avo\nShield : sub"
 GAMECP_HOST_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.gamecp\.net")
@@ -37,10 +43,10 @@ HISTORY_LOOKBACK = timedelta(hours=24)
 HISTORY_POLL_SECONDS = 300
 
 
-def find_nicknames(lines):
+def find_nicknames(lines, pattern):
     found = {}
     for line in lines:
-        match = NICK_LINE.fullmatch(line.strip())
+        match = pattern.fullmatch(line.strip())
         if match:
             nick = match.group(1)
             found.setdefault(nick.casefold(), nick)
@@ -48,13 +54,13 @@ def find_nicknames(lines):
 
 
 def parse_nickname(content):
-    nicknames = find_nicknames(content.splitlines())
+    nicknames = find_nicknames(content.splitlines(), NICK_LINE)
     return nicknames[0] if len(nicknames) == 1 else None
 
 
 def parse_high_claim(content):
     lines = content.splitlines()
-    nicknames = find_nicknames(lines)
+    nicknames = find_nicknames(lines, HIGH_NICK_LINE)
     if len(nicknames) > 1:
         raise ValueError("Kirim satu nickname per pesan.")
 
@@ -65,6 +71,8 @@ def parse_high_claim(content):
             continue
         field, raw_choice = match.groups()
         field = field.lower()
+        if field == "boster":
+            field = "booster"
         alias = re.sub(r"[\s_-]+", "", raw_choice.casefold())
         choice = HIGH_CHOICE_ALIASES[field].get(alias)
         if not choice:
