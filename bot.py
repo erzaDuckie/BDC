@@ -16,26 +16,71 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.1.1"
+BOT_VERSION = "1.2.0"
 NICK_LINE = re.compile(
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
     r"(?:[ \t]*[:=：–—-][ \t]*|[ \t]+)([\w][\w.-]{0,31})",
     re.IGNORECASE,
 )
+HIGH_CHOICE_LINE = re.compile(r"(mask|booster|shield)\s*[:=：]\s*(.*)", re.IGNORECASE)
+HIGH_CHOICE_ALIASES = {
+    "mask": {"warrior": "warrior", "wr": "warrior", "ranger": "ranger", "force": "force",
+        "mage": "force", "launcher": "launcher", "lc": "launcher"},
+    "booster": {"defense": "defense", "def": "defense", "avoid": "avoid", "avo": "avoid"},
+    "shield": {"warrior": "warrior", "shield+7": "warrior", "ranger": "ranger", "sub": "ranger",
+        "subshield": "ranger", "shieldavo": "ranger", "shieldranger": "ranger", "hindaran": "ranger"},
+}
+HIGH_CLAIM_EXAMPLE = "Nick : NamaKarakter\nMask : ranger\nBooster : avo\nShield : sub"
 GAMECP_HOST_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.gamecp\.net")
 HISTORY_LOOKBACK = timedelta(hours=24)
 HISTORY_POLL_SECONDS = 300
 
 
-def parse_nickname(content):
+def find_nicknames(lines):
     found = {}
-    for line in content.splitlines():
+    for line in lines:
         match = NICK_LINE.fullmatch(line.strip())
         if match:
             nick = match.group(1)
             found.setdefault(nick.casefold(), nick)
-    return next(iter(found.values())) if len(found) == 1 else None
+    return list(found.values())
+
+
+def parse_nickname(content):
+    nicknames = find_nicknames(content.splitlines())
+    return nicknames[0] if len(nicknames) == 1 else None
+
+
+def parse_high_claim(content):
+    lines = content.splitlines()
+    nicknames = find_nicknames(lines)
+    if len(nicknames) > 1:
+        raise ValueError("Kirim satu nickname per pesan.")
+
+    choices = {}
+    for line in lines:
+        match = HIGH_CHOICE_LINE.fullmatch(line.strip())
+        if not match:
+            continue
+        field, raw_choice = match.groups()
+        field = field.lower()
+        alias = re.sub(r"[\s_-]+", "", raw_choice.casefold())
+        choice = HIGH_CHOICE_ALIASES[field].get(alias)
+        if not choice:
+            raise ValueError(f"Pilihan {field.title()} belum diisi atau tidak dikenal.")
+        if field in choices and choices[field] != choice:
+            raise ValueError(f"Tulis satu pilihan {field.title()} per pesan.")
+        choices[field] = choice
+
+    if not nicknames and not choices:
+        return None, None
+    missing = [field.title() for field in HIGH_CHOICE_ALIASES if field not in choices]
+    if not nicknames:
+        missing.insert(0, "Nick")
+    if missing:
+        raise ValueError(f"Lengkapi bagian ini: {', '.join(missing)}.")
+    return nicknames[0], choices
 
 
 def package_channels(env):
@@ -103,6 +148,10 @@ class NicknameBot(discord.Client):
             permissions = channel.permissions_for(member)
             missing = [name for name in ("view_channel", "read_message_history", "add_reactions")
                 if not getattr(permissions, name)]
+            if package == "high":
+                send_permission = "send_messages_in_threads" if isinstance(channel, discord.Thread) else "send_messages"
+                if not getattr(permissions, send_permission):
+                    missing.append(send_permission)
             if missing:
                 log.warning("Channel %s %s perlu izin %s", package.upper(), channel_id, ", ".join(missing))
 
@@ -116,7 +165,12 @@ class NicknameBot(discord.Client):
             else:
                 log.warning("Reset klaim ditolak user_id=%s channel_id=%s", message.author.id, message.channel.id)
             return
-        self.enqueue_message(message, source="live")
+        _status, feedback = self.enqueue_message(message, source="live")
+        if feedback:
+            try:
+                await message.reply(feedback, mention_author=False)
+            except (discord.HTTPException, ClientError, TimeoutError) as exc:
+                log.warning("Balasan format HIGH gagal message_id=%s (%s)", message.id, type(exc).__name__)
 
     async def handle_claim_reset(self, message, target):
         user_id = None
@@ -139,21 +193,30 @@ class NicknameBot(discord.Client):
     def enqueue_message(self, message, *, source):
         package = self.channels.get(message.channel.id)
         if not package or message.author.bot or message.webhook_id:
-            return "bot atau webhook"
+            return "bot atau webhook", None
         if not message.content.strip():
-            return "konten kosong"
-        nick = parse_nickname(message.content)
+            return "konten kosong", None
+        choices = None
+        if package == "high":
+            try:
+                nick, choices = parse_high_claim(message.content)
+            except ValueError as exc:
+                return "format HIGH tidak valid", f"{exc}\nKirim ulang klaim HIGH dengan format ini:\n```\n{HIGH_CLAIM_EXAMPLE}\n```"
+        else:
+            nick = parse_nickname(message.content)
         if not nick:
-            return "format lain"
+            return "format lain", None
         queued = self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id),
-            from_history=source == "riwayat")
+            from_history=source == "riwayat", high_choices=choices)
         if not queued:
-            return "sudah tercatat"
+            return "sudah tercatat", None
         job_id, status = queued
         if status != "sudah tercatat":
             log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s sumber=%s",
                 package.upper(), status, nick, job_id, message.channel.id, message.id, source)
-        return status
+        if status == "pilihan berbeda":
+            return status, "Nickname ini sudah punya klaim HIGH aktif dengan pilihan berbeda. Cek klaim sebelumnya bersama GM."
+        return status, None
 
     async def scan_recent_history(self):
         for channel_id, package in self.channels.items():
@@ -172,7 +235,7 @@ class NicknameBot(discord.Client):
             outcomes = Counter()
             try:
                 async for message in history.history(limit=None, after=after, before=started_at, oldest_first=True):
-                    outcome = "sudah bereaksi" if message.reactions else self.enqueue_message(message, source="riwayat")
+                    outcome = "sudah bereaksi" if message.reactions else self.enqueue_message(message, source="riwayat")[0]
                     outcomes[outcome] += 1
             except (discord.HTTPException, ClientError, TimeoutError) as exc:
                 status = getattr(exc, "status", None)
@@ -183,12 +246,14 @@ class NicknameBot(discord.Client):
             if previous is None or outcomes:
                 active = self.queue.active_counts(package)
                 log.info("Riwayat %s channel=%s dibaca=%s masuk=%s bereaksi=%s tercatat=%s kuota=%s "
-                    "konten_kosong=%s format_lain=%s bot_webhook=%s reaksi_dijadwalkan_ulang=%s antre=%s dikerjakan=%s review=%s",
+                    "konten_kosong=%s format_lain=%s bot_webhook=%s reaksi_dijadwalkan_ulang=%s antre=%s dikerjakan=%s review=%s "
+                    "format_high_invalid=%s pilihan_high_berbeda=%s",
                     package.upper(), channel_id, sum(outcomes.values()), outcomes["baru"] + outcomes["digabung"],
                     outcomes["sudah bereaksi"], outcomes["sudah tercatat"], outcomes["ditolak karena kuota"],
                     outcomes["konten kosong"], outcomes["format lain"], outcomes["bot atau webhook"],
                     outcomes["reaksi dijadwalkan ulang"], active.get("pending", 0),
-                    active.get("reserved", 0) + active.get("processing", 0), active.get("review", 0))
+                    active.get("reserved", 0) + active.get("processing", 0), active.get("review", 0),
+                    outcomes["format HIGH tidak valid"], outcomes["pilihan berbeda"])
 
     async def history_loop(self):
         while True:
@@ -245,9 +310,13 @@ def create_app(queue, secret, gamecp_host, discord_ready, high_items=None):
         if action == "take":
             if data.get("gamecp_host") != gamecp_host:
                 return web.json_response({"error": f"Domain GameCP harus {gamecp_host}"}, status=422)
+            if package == "high" and data.get("supports_high_choices") is not True:
+                return web.json_response({"error": "Reload GCP Auto Railway 1.4.0 untuk memproses klaim HIGH"}, status=426)
             job, queued = queue.take(package, token)
             if job and package == "high":
-                job["selections"] = high_items or {}
+                job.setdefault("choices", None)
+                if job["choices"] is None:
+                    job["selections"] = high_items or {}
             return web.json_response({"job": job, "queued": queued})
         if action == "start":
             ok = queue.start(package, job_id, token)

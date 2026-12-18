@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import sqlite3
 import time
@@ -33,6 +34,7 @@ class Queue:
                     package TEXT NOT NULL DEFAULT 'medium',
                     nick TEXT NOT NULL,
                     nick_key TEXT NOT NULL,
+                    high_choices TEXT,
                     state TEXT NOT NULL DEFAULT 'pending',
                     claim_token TEXT UNIQUE,
                     deadline INTEGER,
@@ -53,6 +55,8 @@ class Queue:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}
             if "package" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN package TEXT NOT NULL DEFAULT 'medium'")
+            if "high_choices" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN high_choices TEXT")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(messages)")}
             if "quota_reset" not in columns:
                 db.execute("ALTER TABLE messages ADD COLUMN quota_reset INTEGER NOT NULL DEFAULT 0")
@@ -75,8 +79,9 @@ class Queue:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def enqueue(self, package, nick, channel_id, message_id, user_id, *, from_history=False):
+    def enqueue(self, package, nick, channel_id, message_id, user_id, *, from_history=False, high_choices=None):
         key = nick.casefold()
+        choices_json = json.dumps(high_choices, sort_keys=True) if high_choices is not None else None
         with self.transaction() as db:
             existing = db.execute("""
                 SELECT job_id, state, reaction_due FROM messages JOIN jobs ON jobs.id = messages.job_id
@@ -90,22 +95,27 @@ class Queue:
                     return existing["job_id"], "reaksi dijadwalkan ulang"
                 return existing["job_id"], "sudah tercatat"
             job = db.execute("""
-                SELECT id FROM jobs WHERE package = ? AND nick_key = ?
+                SELECT id, high_choices FROM jobs WHERE package = ? AND nick_key = ?
                     AND state IN ('pending', 'reserved', 'processing', 'review')
             """, (package, key)).fetchone()
             own_job = job and db.execute("SELECT 1 FROM messages WHERE user_id = ? AND job_id = ?",
                 (user_id, job["id"])).fetchone()
-            if own_job or self.used_claim_slots(db, user_id) < self.max_claims:
+            detail = None
+            if package == "high" and job and job["high_choices"] != choices_json:
+                status, detail = "pilihan berbeda", "Nickname sudah punya klaim HIGH aktif dengan pilihan berbeda"
+            elif own_job or self.used_claim_slots(db, user_id) < self.max_claims:
                 job_id = job["id"] if job else db.execute(
-                    "INSERT INTO jobs (package, nick, nick_key) VALUES (?, ?, ?)", (package, nick, key)
+                    "INSERT INTO jobs (package, nick, nick_key, high_choices) VALUES (?, ?, ?, ?)",
+                    (package, nick, key, choices_json)
                 ).lastrowid
                 status = "digabung" if job else "baru"
             else:
+                status, detail = "ditolak karena kuota", "Batas klaim Discord tercapai"
+            if detail:
                 job_id = db.execute("""
                     INSERT INTO jobs (package, nick, nick_key, state, result, detail)
-                    VALUES (?, ?, ?, 'done', 'failed', 'Batas klaim Discord tercapai')
-                """, (package, nick, key)).lastrowid
-                status = "ditolak karena kuota"
+                    VALUES (?, ?, ?, 'done', 'failed', ?)
+                """, (package, nick, key, detail)).lastrowid
             db.execute("""
                 INSERT INTO messages (id, channel_id, user_id, job_id) VALUES (?, ?, ?, ?)
             """, (message_id, channel_id, user_id, job_id))
@@ -157,17 +167,24 @@ class Queue:
         now = int(time.time())
         with self.transaction() as db:
             self.expire(db, now)
-            job = db.execute("SELECT id, nick, state, package FROM jobs WHERE claim_token = ?", (token,)).fetchone()
+            job = db.execute("SELECT id, nick, state, package, high_choices FROM jobs WHERE claim_token = ?",
+                (token,)).fetchone()
             if job and job["package"] != package:
                 return None, 0
             if job is None:
                 job = db.execute("""
                     UPDATE jobs SET state = 'reserved', claim_token = ?, deadline = ?
                     WHERE id = (SELECT id FROM jobs WHERE package = ? AND state = 'pending' ORDER BY id LIMIT 1)
-                    RETURNING id, nick, state, package
+                    RETURNING id, nick, state, package, high_choices
                 """, (token, now + CLAIM_SECONDS, package)).fetchone()
             queued = db.execute("SELECT COUNT(*) FROM jobs WHERE package = ? AND state = 'pending'", (package,)).fetchone()[0]
-            return dict(job) if job else None, queued
+            if not job:
+                return None, queued
+            payload = dict(job)
+            stored_choices = payload.pop("high_choices")
+            if stored_choices is not None:
+                payload["choices"] = json.loads(stored_choices)
+            return payload, queued
 
     def start(self, package, job_id, token):
         now = int(time.time())
