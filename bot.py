@@ -18,7 +18,7 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.2.15"
+BOT_VERSION = "1.2.16"
 NICK_PREFIX = (
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -195,7 +195,7 @@ class HighClaimModal(discord.ui.Modal, title="Klaim Paket HIGH"):
 
 
 class NicknameBot(discord.Client):
-    def __init__(self, queue, channels, admin_ids=(), *, high_command_name="claimhigh"):
+    def __init__(self, queue, channels, admin_ids=(), *, high_command_name="claimhigh", high_command_description=""):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.guild_messages = True
@@ -210,8 +210,13 @@ class NicknameBot(discord.Client):
         if not re.fullmatch(r"[a-z0-9_-]{1,32}", high_command_name):
             log.warning("DISCORD_HIGH_COMMAND_NAME tidak valid. Memakai /claimhigh.")
             high_command_name = "claimhigh"
+        high_command_description = high_command_description.strip()
+        if len(high_command_description) > 100:
+            log.warning("DISCORD_HIGH_COMMAND_DESCRIPTION melebihi 100 karakter. Memakai deskripsi bawaan.")
+            high_command_description = ""
         self.high_command = app_commands.Command(
-            name=high_command_name, description="Ajukan klaim paket HIGH Warden.", callback=self.claim_high
+            name=high_command_name, description=high_command_description or "Ajukan klaim paket HIGH Warden.",
+            callback=self.claim_high
         )
         self.high_command_synced = False
 
@@ -495,7 +500,8 @@ async def main():
     log.info("Bot v%s commit=%s max_claim=%s admin=%s", BOT_VERSION,
         (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "lokal")[:12], max_claims, len(admin_ids))
     async with NicknameBot(queue, channels, admin_ids,
-            high_command_name=os.environ.get("DISCORD_HIGH_COMMAND_NAME", "claimhigh")) as client:
+            high_command_name=os.environ.get("DISCORD_HIGH_COMMAND_NAME", "claimhigh"),
+            high_command_description=os.environ.get("DISCORD_HIGH_COMMAND_DESCRIPTION", "")) as client:
         runner = web.AppRunner(create_app(queue, queue_secret, gamecp_host, client.is_ready, high_items), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "5678"))).start()
