@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 from collections import Counter
 from datetime import timedelta
@@ -11,12 +12,13 @@ from uuid import UUID
 
 import discord
 from aiohttp import ClientError, web
+from discord import app_commands
 
 from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.2.13"
+BOT_VERSION = "1.2.14"
 NICK_PREFIX = (
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -50,6 +52,12 @@ HIGH_CHOICE_HELP = {
     "mask": "Warrior, Ranger, Force, atau Launcher",
     "booster": "Defense atau Avoid",
     "shield": "Shield +7 atau SubShield",
+}
+HIGH_SLASH_OPTIONS = {
+    "mask": {"warrior": "Warrior", "ranger": "Ranger", "force": "Force (Cora/Bellato)",
+        "launcher": "Launcher (Accretia)"},
+    "booster": {"defense": "Defense", "avoid": "Avoid"},
+    "shield": {"warrior": "Celestial Shield +7", "ranger": "Celestial SubShield"},
 }
 HIGH_CLAIM_EXAMPLE = "Nick : NamaKarakter\nMask : ranger\nBooster : avo\nShield : sub"
 GAMECP_HOST_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.gamecp\.net")
@@ -157,7 +165,7 @@ def parse_admin_ids(raw):
 
 
 class NicknameBot(discord.Client):
-    def __init__(self, queue, channels, admin_ids=()):
+    def __init__(self, queue, channels, admin_ids=(), *, high_command_name="claimhigh"):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.guild_messages = True
@@ -167,6 +175,15 @@ class NicknameBot(discord.Client):
         self.channels = channels
         self.admin_ids = frozenset(admin_ids)
         self.history_checked_at = {}
+        self.command_tree = app_commands.CommandTree(self)
+        high_command_name = high_command_name.strip().removeprefix("/").lower() or "claimhigh"
+        if not re.fullmatch(r"[a-z0-9_-]{1,32}", high_command_name):
+            log.warning("DISCORD_HIGH_COMMAND_NAME tidak valid. Memakai /claimhigh.")
+            high_command_name = "claimhigh"
+        self.high_command = app_commands.Command(
+            name=high_command_name, description="Ajukan klaim paket HIGH Warden.", callback=self.claim_high
+        )
+        self.high_command_synced = False
 
     async def on_ready(self):
         log.info("Discord siap. Routing channel: %s", self.channels)
@@ -188,6 +205,59 @@ class NicknameBot(discord.Client):
                     missing.append(send_permission)
             if missing:
                 log.warning("Channel %s %s perlu izin %s", package.upper(), channel_id, ", ".join(missing))
+            if package == "high" and not self.high_command_synced:
+                self.command_tree.add_command(self.high_command, guild=channel.guild, override=True)
+                try:
+                    await self.command_tree.sync(guild=channel.guild)
+                except (discord.HTTPException, app_commands.CommandSyncFailure) as exc:
+                    log.warning("Pendaftaran /%s gagal guild_id=%s (%s)", self.high_command.name,
+                        channel.guild.id, type(exc).__name__)
+                else:
+                    self.high_command_synced = True
+                    log.info("/%s terdaftar guild_id=%s channel_id=%s", self.high_command.name,
+                        channel.guild.id, channel_id)
+
+    @app_commands.describe(nick="Nickname karakter sesuai GameCP", mask="Mask", booster="Booster", shield="Shield")
+    @app_commands.choices(**{
+        field: [app_commands.Choice(name=label, value=value) for value, label in options.items()]
+        for field, options in HIGH_SLASH_OPTIONS.items()
+    })
+    async def claim_high(self, interaction: discord.Interaction, nick: str, mask: str, booster: str, shield: str):
+        if self.channels.get(interaction.channel_id) != "high":
+            await interaction.response.send_message(
+                f"Gunakan /{self.high_command.name} di channel HIGH.", ephemeral=True
+            )
+            return
+
+        nick = nick.strip()
+        choices = {"mask": mask, "booster": booster, "shield": shield}
+        if not HIGH_NICK_LINE.fullmatch(f"Nick : {nick}"):
+            await interaction.response.send_message("Isi nickname karakter persis seperti di GameCP.", ephemeral=True)
+            return
+        if any(value not in HIGH_SLASH_OPTIONS[field] for field, value in choices.items()):
+            await interaction.response.send_message("Pilih Mask, Booster, dan Shield dari daftar.", ephemeral=True)
+            return
+
+        await interaction.response.defer(thinking=True)
+        message = await interaction.original_response()
+        try:
+            job_id, status = self.enqueue_claim("high", nick, interaction.channel_id, message.id,
+                interaction.user.id, source="slash", choices=choices)
+        except sqlite3.Error:
+            log.exception("Antrean /%s gagal message_id=%s", self.high_command.name, message.id)
+            await interaction.edit_original_response(content="Klaim belum tercatat. Coba lagi sebentar.")
+            return
+
+        result_text = {
+            "baru": "Masuk antrean HIGH",
+            "digabung": "Mengikuti klaim HIGH yang sudah aktif",
+            "pilihan berbeda": "Ditolak. Nickname ini sudah punya klaim HIGH aktif dengan pilihan berbeda",
+            "ditolak karena kuota": "Ditolak. Batas klaim Discord tercapai",
+        }.get(status, "Klaim HIGH sudah tercatat")
+        items = " · ".join(HIGH_SLASH_OPTIONS[field][value] for field, value in choices.items())
+        await interaction.edit_original_response(
+            content=f"**{result_text}.**\n`{nick}` · {items}" + (f" · #{job_id}" if job_id is not None else "")
+        )
 
     async def on_message(self, message):
         if message.channel.id not in self.channels or message.author.bot or message.webhook_id:
@@ -240,17 +310,22 @@ class NicknameBot(discord.Client):
             nick = parse_nickname(message.content)
         if not nick:
             return "format lain", None
-        queued = self.queue.enqueue(package, nick, str(message.channel.id), str(message.id), str(message.author.id),
-            from_history=source == "riwayat", high_choices=choices)
-        if not queued:
-            return "sudah tercatat", None
-        job_id, status = queued
-        if status != "sudah tercatat":
-            log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s sumber=%s",
-                package.upper(), status, nick, job_id, message.channel.id, message.id, source)
+        _, status = self.enqueue_claim(package, nick, message.channel.id, message.id, message.author.id,
+            source=source, choices=choices)
         if status == "pilihan berbeda":
             return status, "Nickname ini sudah punya klaim HIGH aktif dengan pilihan berbeda. Cek klaim sebelumnya bersama GM."
         return status, None
+
+    def enqueue_claim(self, package, nick, channel_id, message_id, user_id, *, source, choices):
+        queued = self.queue.enqueue(package, nick, str(channel_id), str(message_id), str(user_id),
+            from_history=source == "riwayat", high_choices=choices)
+        if not queued:
+            return None, "sudah tercatat"
+        job_id, status = queued
+        if status != "sudah tercatat":
+            log.info("Antrean %s %s nick=%s job_id=%s channel_id=%s message_id=%s sumber=%s",
+                package.upper(), status, nick, job_id, channel_id, message_id, source)
+        return job_id, status
 
     async def scan_recent_history(self):
         for channel_id, package in self.channels.items():
@@ -387,7 +462,8 @@ async def main():
     queue = Queue(database_path(), max_claims=max_claims)
     log.info("Bot v%s commit=%s max_claim=%s admin=%s", BOT_VERSION,
         (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "lokal")[:12], max_claims, len(admin_ids))
-    async with NicknameBot(queue, channels, admin_ids) as client:
+    async with NicknameBot(queue, channels, admin_ids,
+            high_command_name=os.environ.get("DISCORD_HIGH_COMMAND_NAME", "claimhigh")) as client:
         runner = web.AppRunner(create_app(queue, queue_secret, gamecp_host, client.is_ready, high_items), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "5678"))).start()
