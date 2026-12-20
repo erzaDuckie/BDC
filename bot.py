@@ -16,7 +16,7 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.2.10"
+BOT_VERSION = "1.2.13"
 NICK_PREFIX = (
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -25,23 +25,31 @@ NICK_PREFIX = (
 NICK_LINE = re.compile(NICK_PREFIX + r"([\w][\w.-]{0,31})", re.IGNORECASE)
 HIGH_NICK_LINE = re.compile(NICK_PREFIX + r"([\w][\w.!?-]{0,31})", re.IGNORECASE)
 HIGH_CHOICE_LINE = re.compile(
-    r"(mask|booster|boster|bosster|shieldd|shield|shiled|shild)(?:[ \t]*[:=：][ \t]*|[ \t]+)(.*)", re.IGNORECASE
+    r"(mask|booster|boster|bosster|booseter|shieldd|shield|sheild|shiled|shild)"
+    r"(?:[ \t]*[:=：][ \t]*|[ \t]+)(.*)", re.IGNORECASE
 )
+HIGH_RACE_SUFFIX = re.compile(r"\s+(?:bells|bellato|cora|accretia)\s*$", re.IGNORECASE)
 HIGH_CHOICE_ALIASES = {
     "mask": {"warrior": "warrior", "warior": "warrior", "wr": "warrior", "ranger": "ranger",
-        "rangger": "ranger", "ramger": "ranger", "force": "force",
+        "rangger": "ranger", "ramger": "ranger", "renger": "ranger", "force": "force",
         "mage": "force", "masklubu+7(force)": "force", "launcher": "launcher", "laucher": "launcher",
         "lau": "launcher", "launcer": "launcher", "lc": "launcher"},
     "booster": {"defense": "defense", "def": "defense", "deff": "defense", "deffense": "defense", "deffend": "defense",
-        "avoid": "avoid", "avo": "avoid", "void": "avoid", "miss": "avoid", "hind": "avoid", "hindaran": "avoid",
-        "boostercelestial+7(avoid)": "avoid"},
+        "avoid": "avoid", "avo": "avoid", "void": "avoid", "miss": "avoid", "hin": "avoid", "hind": "avoid", "hindaran": "avoid",
+        "serhind": "avoid", "boostercelestial+7(avoid)": "avoid"},
     "shield": {"warrior": "warrior", "shield": "warrior", "shield+7": "warrior",
         "defense": "warrior", "def": "warrior", "deff": "warrior", "deffense": "warrior", "deffend": "warrior",
-        "deff+7": "warrior", "shield(deff)": "warrior", "shiled": "warrior", "shielddefense": "warrior",
+        "deff+7": "warrior", "favor+7": "warrior", "shield(deff)": "warrior", "sheild": "warrior",
+        "shiled": "warrior", "shild": "warrior", "shielddefense": "warrior",
         "shielddef": "warrior", "shielddeff": "warrior", "ranger": "ranger",
-        "sub": "ranger", "subshield": "ranger", "subshiled": "ranger", "subshild": "ranger",
+        "sub": "ranger", "subshield": "ranger", "shubshield": "ranger", "subshiled": "ranger", "subshild": "ranger",
         "voidshield": "ranger", "subshieldcelestial": "ranger", "shieldavo": "ranger",
-        "shieldranger": "ranger", "avoid": "ranger", "hindaran": "ranger"},
+        "shieldranger": "ranger", "avoid": "ranger", "hin": "ranger", "hind": "ranger", "hindaran": "ranger"},
+}
+HIGH_CHOICE_HELP = {
+    "mask": "Warrior, Ranger, Force, atau Launcher",
+    "booster": "Defense atau Avoid",
+    "shield": "Shield +7 atau SubShield",
 }
 HIGH_CLAIM_EXAMPLE = "Nick : NamaKarakter\nMask : ranger\nBooster : avo\nShield : sub"
 GAMECP_HOST_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.gamecp\.net")
@@ -71,34 +79,41 @@ def parse_high_claim(content):
         raise ValueError("Kirim satu nickname per pesan.")
 
     choices = {}
+    errors = {}
     for line in lines:
         match = HIGH_CHOICE_LINE.fullmatch(line.strip())
         if not match:
             continue
         field, raw_choice = match.groups()
         field = field.lower()
-        if field in ("boster", "bosster"):
+        if field in ("boster", "bosster", "booseter"):
             field = "booster"
-        elif field in ("shiled", "shild", "shieldd"):
+        elif field in ("sheild", "shiled", "shild", "shieldd"):
             field = "shield"
-        alias = re.sub(r"[\s_-]+", "", raw_choice.casefold())
+        item_choice = HIGH_RACE_SUFFIX.sub("", raw_choice)
+        alias = re.sub(r"[\s_-]+", "", item_choice.casefold())
         requested = {HIGH_CHOICE_ALIASES[field].get(part) for part in alias.split("/")}
         if None in requested:
-            raise ValueError(f"Pilihan {field.title()} belum diisi atau tidak dikenal.")
+            errors[field] = f"Pilihan {field.title()} belum diisi atau tidak dikenal. Pilih {HIGH_CHOICE_HELP[field]}."
+            continue
         if len(requested) != 1:
-            raise ValueError(f"Tulis satu pilihan {field.title()} per pesan.")
+            errors[field] = f"Tulis satu pilihan {field.title()} per pesan. Pilih {HIGH_CHOICE_HELP[field]}."
+            continue
         choice = requested.pop()
         if field in choices and choices[field] != choice:
-            raise ValueError(f"Tulis satu pilihan {field.title()} per pesan.")
+            errors[field] = f"Tulis satu pilihan {field.title()} per pesan. Pilih {HIGH_CHOICE_HELP[field]}."
+            continue
         choices[field] = choice
 
-    if not nicknames and not choices:
+    if not nicknames and not choices and not errors:
         return None, None
-    missing = [field.title() for field in HIGH_CHOICE_ALIASES if field not in choices]
+    missing = [field.title() for field in HIGH_CHOICE_ALIASES if field not in choices and field not in errors]
     if not nicknames:
         missing.insert(0, "Nick")
     if missing:
-        raise ValueError(f"Lengkapi bagian ini: {', '.join(missing)}.")
+        errors["missing"] = f"Lengkapi bagian ini: {', '.join(missing)}."
+    if errors:
+        raise ValueError("\n".join(errors.values()))
     return nicknames[0], choices
 
 
