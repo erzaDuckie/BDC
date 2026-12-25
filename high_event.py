@@ -2,7 +2,6 @@ import asyncio
 import json
 import re
 import sqlite3
-import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -49,14 +48,6 @@ def seed(queue):
         load_catalog(queue)
 
 
-def heartbeat(queue):
-    stamp = queue.config("pulse")
-    if not stamp:
-        return "Extension belum terhubung."
-    age = max(0, int(time.time()) - stamp)
-    return f"Extension terakhir terhubung {age} detik lalu." if age > 60 else "Extension terhubung."
-
-
 class EventForm(discord.ui.Modal, title="Klaim EVENT"):
     def __init__(self, bot, event, race):
         super().__init__(timeout=600)
@@ -94,7 +85,6 @@ class EventForm(discord.ui.Modal, title="Klaim EVENT"):
             }.get(status, "Cek status klaim.")
             if status in ("baru", "digabung"):
                 message += f"\n{nick} · {self.race.title()}\n" + "\n".join(items.values())
-                message += "\n" + heartbeat(self.bot.queue)
         except sqlite3.Error:
             message = "Antrean belum bisa dibaca. Cek status sebelum mencoba lagi."
         await interaction.edit_original_response(content=message, allowed_mentions=discord.AllowedMentions.none())
@@ -187,13 +177,17 @@ class Panel(discord.ui.View):
         row = await asyncio.to_thread(self.bot.queue.latest_high, interaction.user.id)
         msg = "Belum ada klaim EVENT."
         if row:
-            labels = {"pending": "Dalam antrean", "reserved": "Diambil extension", "processing": "Diproses",
+            labels = {"pending": "Dalam antrean", "reserved": "Diproses", "processing": "Diproses",
                       "review": "Menunggu verifikasi GM", "success": "Berhasil", "already": "Sudah diklaim",
                       "failed": "Gagal", "not_req": "Syarat belum terpenuhi"}
             msg = f"#{row['id']} · {row['nick']} · {labels[row['result'] or row['state']]}"
-            if row["state"] == "review" or row["result"] == "failed":
-                msg += "\n" + row["detail"][:200]
-        await interaction.edit_original_response(content=msg + "\n" + heartbeat(self.bot.queue),
+            if row["state"] == "review":
+                msg += "\nTunggu konfirmasi GM sebelum mencoba lagi."
+            elif row["result"] == "failed" and row["detail"].startswith("Ras berbeda."):
+                msg += "\nRas yang dipilih berbeda dari ras karakter. Buka Klaim EVENT dan pilih ras yang sesuai."
+            elif row["result"] == "failed":
+                msg += "\nPeriksa nama karakter dan pilihan item. Hubungi GM jika masih gagal."
+        await interaction.edit_original_response(content=msg,
                                                 allowed_mentions=discord.AllowedMentions.none())
 
     @discord.ui.button(label="Kelola event", custom_id="high:admin")
