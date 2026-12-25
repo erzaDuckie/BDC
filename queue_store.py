@@ -56,6 +56,8 @@ class Queue:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}
             if "package" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN package TEXT NOT NULL DEFAULT 'medium'")
+            if "start_owner" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN start_owner TEXT")
             if "high_choices" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN high_choices TEXT")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(messages)")}
@@ -236,7 +238,7 @@ class Queue:
                 payload["choices"] = json.loads(stored_choices)
             return payload, queued
 
-    def start(self, package, job_id, token):
+    def start(self, package, job_id, token, owner=None):
         now = int(time.time())
         with self.transaction() as db:
             self.expire(db, now)
@@ -244,11 +246,18 @@ class Queue:
                     "SELECT 1 FROM high_config WHERE key='active'").fetchone():
                 return False
             job = db.execute("""
-                UPDATE jobs SET state = 'processing', deadline = ?
-                WHERE package = ? AND id = ? AND claim_token = ? AND state IN ('reserved', 'processing')
+                UPDATE jobs SET state = 'processing', deadline = ?, start_owner = ?
+                WHERE package = ? AND id = ? AND claim_token = ? AND state = 'reserved'
                 RETURNING id
-            """, (now + PROCESS_SECONDS, package, job_id, token)).fetchone()
-            return job is not None
+            """, (now + PROCESS_SECONDS, owner, package, job_id, token)).fetchone()
+            if job:
+                return True
+            # A lost HTTP response may be retried by the original worker only.
+            # Never extend the processing deadline on a retry.
+            return db.execute("""
+                SELECT 1 FROM jobs WHERE package = ? AND id = ? AND claim_token = ?
+                AND state = 'processing' AND start_owner IS ?
+            """, (package, job_id, token, owner)).fetchone() is not None
 
     def finish(self, package, job_id, token, result, detail):
         with self.transaction() as db:

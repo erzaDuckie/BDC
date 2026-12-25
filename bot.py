@@ -20,7 +20,7 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.3.0"
+BOT_VERSION = "1.3.1"
 NICK_PREFIX = (
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -503,7 +503,13 @@ def create_app(queue, secret, gamecp_host, discord_ready, high_items=None):
                     job["selections"] = high_items or {}
             return web.json_response({"job": job, "queued": queued})
         if action == "start":
-            ok = await asyncio.to_thread(queue.start, package, job_id, token)
+            owner = data.get("worker_id")
+            if owner is not None:
+                try:
+                    owner = str(UUID(owner))
+                except (ValueError, AttributeError, TypeError):
+                    return web.json_response({"error": "Invalid worker ID"}, status=400)
+            ok = await asyncio.to_thread(queue.start, package, job_id, token, owner)
             if ok:
                 log.info("GCP Auto mulai %s job_id=%s", package.upper(), job_id)
         else:
