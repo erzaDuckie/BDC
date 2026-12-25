@@ -54,11 +54,13 @@ class EventForm(discord.ui.Modal, title="Klaim EVENT"):
         self.bot = bot
         self.event = event
         self.race = race
-        self.title = f"Klaim EVENT · {race.title()}"
+        self.suffix = f" · {race.title()}" if race else ""
+        self.title = "Klaim EVENT" + self.suffix
+        self.catalog = event["races"][race] if race else next(iter(event["races"].values()))
         self.nick = discord.ui.TextInput(max_length=17, placeholder="Sesuai GameCP")
         self.add_item(discord.ui.Label(text="Nama karakter", component=self.nick))
         self.fields = {}
-        for name, labels in event["races"][race].items():
+        for name, labels in self.catalog.items():
             options = [discord.SelectOption(label=event["aliases"].get(label, label), value=str(i))
                        for i, label in enumerate(labels)]
             select = discord.ui.Select(options=options, placeholder="Pilih item")
@@ -70,7 +72,7 @@ class EventForm(discord.ui.Modal, title="Klaim EVENT"):
         if not re.fullmatch(r"[\w][\w.!?-]{0,16}", nick):
             return await interaction.response.send_message("Periksa nama karakter.", ephemeral=True)
         await interaction.response.defer(ephemeral=True, thinking=True)
-        fields = self.event["races"][self.race]
+        fields = self.catalog
         items = {key: fields[key][int(select.values[0])] for key, select in self.fields.items()}
         choices = {"event": self.event["version"], "race": self.race, "items": items}
         try:
@@ -84,7 +86,7 @@ class EventForm(discord.ui.Modal, title="Klaim EVENT"):
                 "event berubah": "Event berubah. Buka ulang form.",
             }.get(status, "Cek status klaim.")
             if status in ("baru", "digabung"):
-                message += f"\n{nick} · {self.race.title()}\n" + "\n".join(items.values())
+                message += f"\n{nick}{self.suffix}\n" + "\n".join(items.values())
         except sqlite3.Error:
             message = "Antrean belum bisa dibaca. Cek status sebelum mencoba lagi."
         await interaction.edit_original_response(content=message, allowed_mentions=discord.AllowedMentions.none())
@@ -95,6 +97,9 @@ async def open_form(bot, interaction):
     if not event:
         return await interaction.response.send_message("Event belum aktif.", ephemeral=True)
     races = list(event["races"])
+    if set(races) == {"accretia", "bellato", "cora"} and all(
+            fields == event["races"][races[0]] for fields in event["races"].values()):
+        return await interaction.response.send_modal(EventForm(bot, event, None))
     if len(races) == 1:
         return await interaction.response.send_modal(EventForm(bot, event, races[0]))
     view = discord.ui.View(timeout=300)
