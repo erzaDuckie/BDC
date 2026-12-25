@@ -166,7 +166,7 @@ def parse_admin_ids(raw):
     return ids
 
 
-class HighClaimModal(discord.ui.Modal, title="Klaim Paket HIGH"):
+class HighClaimModal(discord.ui.Modal, title="Klaim Paket EVENT"):
     def __init__(self, bot):
         super().__init__(timeout=300)
         self.bot = bot
@@ -217,7 +217,7 @@ class NicknameBot(discord.Client):
             log.warning("DISCORD_HIGH_COMMAND_DESCRIPTION melebihi 100 karakter. Memakai deskripsi bawaan.")
             high_command_description = ""
         self.high_command = app_commands.Command(
-            name=high_command_name, description=high_command_description or "Ajukan klaim paket HIGH Warden.",
+            name=high_command_name, description=high_command_description or "Ajukan klaim paket EVENT Warden.",
             callback=self.claim_high
         )
         self.high_command_synced = False
@@ -307,9 +307,17 @@ class NicknameBot(discord.Client):
         if message.channel.id not in self.channels or message.author.bot or message.webhook_id:
             return
         parts = message.content.split(maxsplit=1)
-        if parts and parts[0].lower() == "!panelhigh" and self.channels[message.channel.id] == "high":
+        if parts and parts[0].lower() in ("!panelhigh", "!panelevent", "!draftevent") and self.channels[message.channel.id] == "high":
             if message.author.id in self.admin_ids:
-                await message.channel.send("**Klaim Paket HIGH · WARDEN**\nIsi nama karakter sesuai GameCP dan pilih item.",
+                if parts[0].lower() == "!draftevent":
+                    try:
+                        await asyncio.to_thread(high_event.load_catalog, self.queue)
+                        reply = "Draf tiga ras siap. Periksa Kelola event sebelum aktivasi."
+                    except ValueError as exc:
+                        reply = str(exc)
+                    await message.channel.send(reply)
+                    return
+                await message.channel.send("**Klaim Paket EVENT · WARDEN**\nIsi nama karakter sesuai GameCP dan pilih item.",
                                            view=high_event.Panel(self))
             return
         if parts and parts[0].lower() == "!resetclaims":

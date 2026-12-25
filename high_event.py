@@ -31,10 +31,22 @@ def capture(queue, race, fields):
     queue.save_race(race, fields)
 
 
+def load_catalog(queue):
+    catalog = json.loads(Path(__file__).with_name("warden-high.json").read_text(encoding="utf-8"))
+    if set(catalog) != {"bellato", "cora", "accretia"}:
+        raise ValueError("Katalog tiga ras belum lengkap.")
+    for fields in catalog.values():
+        validate(fields)
+    with queue.transaction() as db:
+        row = db.execute("SELECT value FROM high_config WHERE key='draft'").fetchone()
+        if row and any(catalog.get(race) != fields for race, fields in json.loads(row[0]).items()):
+            raise ValueError("Draf berbeda. Periksa Kelola event dulu sebelum mengosongkan draf.")
+        db.execute("INSERT OR REPLACE INTO high_config VALUES ('draft', ?)", (json.dumps(catalog),))
+
+
 def seed(queue):
     if not queue.config("active") and not queue.config("draft"):
-        for race, fields in json.loads(Path(__file__).with_name("warden-high.json").read_text()).items():
-            capture(queue, race, fields)
+        load_catalog(queue)
 
 
 def heartbeat(queue):
@@ -45,13 +57,13 @@ def heartbeat(queue):
     return f"Extension terakhir terhubung {age} detik lalu." if age > 60 else "Extension terhubung."
 
 
-class EventForm(discord.ui.Modal, title="Klaim HIGH"):
+class EventForm(discord.ui.Modal, title="Klaim EVENT"):
     def __init__(self, bot, event, race):
         super().__init__(timeout=600)
         self.bot = bot
         self.event = event
         self.race = race
-        self.title = f"Klaim HIGH · {race.title()}"
+        self.title = f"Klaim EVENT · {race.title()}"
         self.nick = discord.ui.TextInput(max_length=17, placeholder="Sesuai GameCP")
         self.add_item(discord.ui.Label(text="Nama karakter", component=self.nick))
         self.fields = {}
@@ -151,7 +163,7 @@ class Preview(discord.ui.View):
         event = {"version": uuid4().hex, "races": self.catalog, "aliases": self.aliases}
         try:
             ok = await asyncio.to_thread(self.bot.queue.configure, "active", event, self.catalog)
-            msg = "Event HIGH aktif." if ok else "Draf berubah. Buka pratinjau lagi."
+            msg = "Event aktif." if ok else "Draf berubah. Buka pratinjau lagi."
         except ValueError as exc:
             msg = str(exc)
         await interaction.edit_original_response(content=msg)
@@ -165,7 +177,7 @@ class Panel(discord.ui.View):
     async def interaction_check(self, interaction):
         return self.bot.channels.get(interaction.channel_id) == "high"
 
-    @discord.ui.button(label="Klaim HIGH", custom_id="high:claim", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Klaim EVENT", custom_id="high:claim", style=discord.ButtonStyle.success)
     async def claim(self, interaction, button):
         await self.bot.claim_high(interaction)
 
@@ -173,7 +185,7 @@ class Panel(discord.ui.View):
     async def status(self, interaction, button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         row = await asyncio.to_thread(self.bot.queue.latest_high, interaction.user.id)
-        msg = "Belum ada klaim HIGH."
+        msg = "Belum ada klaim EVENT."
         if row:
             labels = {"pending": "Dalam antrean", "reserved": "Diambil extension", "processing": "Diproses",
                       "review": "Menunggu verifikasi GM", "success": "Berhasil", "already": "Sudah diklaim",

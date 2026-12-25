@@ -25,5 +25,59 @@
       "Dementor Dimensional Defense Booster [ATK +4%] [7D]",
       "Dementor Dimensional Avoid Booster [ATK +4%] [7D]"
     ]
+  },
+  "accretia": {
+    "weapon[0]": [
+      "[Tier I] Celestial Back Blade Custom [7D]",
+      "[Tier I] Celestial Soul Eater [7D]",
+      "[Tier I] Celestial Armor Killer Type 2 [7D]",
+      "[Tier I] Celestial Apocalypse [7D]",
+      "[Tier I] Celestial Baltin Toel [7D]",
+      "[Tier I] Celestial Blunt of Repose [7D]",
+      "[Tier I] Celestial Divine Core [7D]",
+      "[Tier I] Celestial Name of Vengeance [7D]",
+      "[Tier I] Celestial Aldebaran [7D]",
+      "[Tier I] Celestial Beleropon [7D]",
+      "[Tier I] Celestial Twin Impact [7D]",
+      "[Tier I] Celestial M-72A3 Shadow Bullet [7D]",
+      "[Tier I] Celestial MG-L-073GA ThunderBolt [7D]",
+      "[Tier I] Celestial Beat of Beast [7D]",
+      "[Tier I] Celestial Judecker [7D]",
+      "[Tier I] Celestial Revanthane [7D]",
+      "[Tier I] Celestial Tartharos [7D]",
+      "[Tier I] Celestial Granade Launcher [7D]",
+      "[Tier I] Celestial Wing [7D]"
+    ],
+    "booster[0]": [
+      "Dementor Dimensional Defense Booster [ATK +4%] [7D]",
+      "Dementor Dimensional Avoid Booster [ATK +4%] [7D]"
+    ]
+  },
+  "cora": {
+    "weapon[0]": [
+      "[Tier I] Celestial Back Blade Custom [7D]",
+      "[Tier I] Celestial Soul Eater [7D]",
+      "[Tier I] Celestial Armor Killer Type 2 [7D]",
+      "[Tier I] Celestial Apocalypse [7D]",
+      "[Tier I] Celestial Baltin Toel [7D]",
+      "[Tier I] Celestial Blunt of Repose [7D]",
+      "[Tier I] Celestial Divine Core [7D]",
+      "[Tier I] Celestial Name of Vengeance [7D]",
+      "[Tier I] Celestial Aldebaran [7D]",
+      "[Tier I] Celestial Beleropon [7D]",
+      "[Tier I] Celestial Twin Impact [7D]",
+      "[Tier I] Celestial M-72A3 Shadow Bullet [7D]",
+      "[Tier I] Celestial MG-L-073GA ThunderBolt [7D]",
+      "[Tier I] Celestial Beat of Beast [7D]",
+      "[Tier I] Celestial Judecker [7D]",
+      "[Tier I] Celestial Revanthane [7D]",
+      "[Tier I] Celestial Tartharos [7D]",
+      "[Tier I] Celestial Granade Launcher [7D]",
+      "[Tier I] Celestial Wing [7D]"
+    ],
+    "booster[0]": [
+      "Dementor Dimensional Defense Booster [ATK +4%] [7D]",
+      "Dementor Dimensional Avoid Booster [ATK +4%] [7D]"
+    ]
   }
 }
