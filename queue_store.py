@@ -49,6 +49,7 @@ class Queue:
                     reaction_due INTEGER NOT NULL DEFAULT 0,
                     quota_reset INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS high_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS claim_resets (message_id TEXT PRIMARY KEY);
             """)
         with self.transaction() as db:
@@ -79,10 +80,59 @@ class Queue:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
+    def config(self, key):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT value FROM high_config WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def clear_draft(self, expected):
+        with self.transaction() as db:
+            row = db.execute("SELECT value FROM high_config WHERE key='draft'").fetchone()
+            if not row or json.loads(row[0]) != expected:
+                return False
+            db.execute("DELETE FROM high_config WHERE key='draft'")
+            return True
+
+    def save_race(self, race, fields):
+        with self.transaction() as db:
+            row = db.execute("SELECT value FROM high_config WHERE key='draft'").fetchone()
+            draft = json.loads(row[0]) if row else {}
+            draft[race] = fields
+            db.execute("INSERT OR REPLACE INTO high_config VALUES ('draft', ?)", (json.dumps(draft),))
+
+    def configure(self, key, value, expected=None):
+        with self.transaction() as db:
+            if expected is not None:
+                draft = db.execute("SELECT value FROM high_config WHERE key='draft'").fetchone()
+                if not draft or json.loads(draft[0]) != expected:
+                    return False
+                db.execute("DELETE FROM high_config WHERE key='draft'")
+            if key == "active":
+                self.expire(db, int(time.time()))
+                if db.execute("SELECT 1 FROM jobs WHERE package='high' AND state='processing'").fetchone():
+                    raise ValueError("Tunggu klaim HIGH yang sedang diproses selesai.")
+                db.execute("""UPDATE jobs SET state='review', deadline=NULL, claim_token=NULL,
+                    detail='Event berubah sebelum diproses' WHERE package='high' AND state IN ('pending','reserved')""")
+            db.execute("INSERT OR REPLACE INTO high_config VALUES (?,?)", (key, json.dumps(value)))
+            return True
+
+    def latest_high(self, user):
+        with closing(self.connect()) as db:
+            return db.execute("""SELECT j.id, nick, state, result, detail FROM jobs j
+                JOIN messages m ON m.job_id=j.id WHERE package='high' AND user_id=?
+                ORDER BY j.id DESC LIMIT 1""", (str(user),)).fetchone()
+
     def enqueue(self, package, nick, channel_id, message_id, user_id, *, from_history=False, high_choices=None):
         key = nick.casefold()
         choices_json = json.dumps(high_choices, sort_keys=True) if high_choices is not None else None
         with self.transaction() as db:
+            if package == "high":
+                active = db.execute("SELECT value FROM high_config WHERE key='active'").fetchone()
+                if not active and db.execute("SELECT 1 FROM high_config WHERE key='draft'").fetchone():
+                    return None, "event berubah"
+                version = (high_choices or {}).get("event")
+                if (json.loads(active[0])["version"] if active else None) != version:
+                    return None, "event berubah"
             existing = db.execute("""
                 SELECT job_id, state, reaction_due FROM messages JOIN jobs ON jobs.id = messages.job_id
                 WHERE messages.id = ?
@@ -190,6 +240,9 @@ class Queue:
         now = int(time.time())
         with self.transaction() as db:
             self.expire(db, now)
+            if package == "high" and db.execute("SELECT 1 FROM high_config WHERE key='draft'").fetchone() and not db.execute(
+                    "SELECT 1 FROM high_config WHERE key='active'").fetchone():
+                return False
             job = db.execute("""
                 UPDATE jobs SET state = 'processing', deadline = ?
                 WHERE package = ? AND id = ? AND claim_token = ? AND state IN ('reserved', 'processing')
@@ -220,7 +273,7 @@ class Queue:
             self.expire(db, now)
             return db.execute("""
                 SELECT messages.id, channel_id, job_id, package, result FROM messages JOIN jobs ON jobs.id = job_id
-                WHERE state = 'done' AND reaction_due BETWEEN 0 AND ?
+                WHERE messages.id NOT LIKE 'ui:%' AND state = 'done' AND reaction_due BETWEEN 0 AND ?
                 ORDER BY reaction_due, messages.id LIMIT 25
             """, (now,)).fetchall()
 

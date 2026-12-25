@@ -1,4 +1,6 @@
 import asyncio
+import time
+import high_event
 import json
 import logging
 import os
@@ -18,7 +20,7 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.2.16"
+BOT_VERSION = "1.3.0"
 NICK_PREFIX = (
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -220,6 +222,9 @@ class NicknameBot(discord.Client):
         )
         self.high_command_synced = False
 
+    async def setup_hook(self):
+        self.add_view(high_event.Panel(self))
+
     async def on_ready(self):
         log.info("Discord siap. Routing channel: %s", self.channels)
         for channel_id, package in self.channels.items():
@@ -258,6 +263,8 @@ class NicknameBot(discord.Client):
                 f"Gunakan /{self.high_command.name} di channel HIGH.", ephemeral=True
             )
             return
+        if self.queue.config("active") or self.queue.config("draft") or getattr(self, "warden_event", False):
+            return await high_event.open_form(self, interaction)
         await interaction.response.send_modal(HighClaimModal(self))
 
     async def submit_high_claim(self, interaction: discord.Interaction, nick: str, choices):
@@ -300,6 +307,11 @@ class NicknameBot(discord.Client):
         if message.channel.id not in self.channels or message.author.bot or message.webhook_id:
             return
         parts = message.content.split(maxsplit=1)
+        if parts and parts[0].lower() == "!panelhigh" and self.channels[message.channel.id] == "high":
+            if message.author.id in self.admin_ids:
+                await message.channel.send("**Klaim Paket HIGH · WARDEN**\nIsi nama karakter sesuai GameCP dan pilih item.",
+                                           view=high_event.Panel(self))
+            return
         if parts and parts[0].lower() == "!resetclaims":
             if message.author.id in self.admin_ids:
                 await self.handle_claim_reset(message, parts[1].strip() if len(parts) > 1 else "")
@@ -339,6 +351,8 @@ class NicknameBot(discord.Client):
             return "konten kosong", None
         choices = None
         if package == "high":
+            if self.queue.config("active") or self.queue.config("draft") or getattr(self, "warden_event", False):
+                return "panel HIGH", None
             try:
                 nick, choices = parse_high_claim(message.content)
             except ValueError as exc:
@@ -444,6 +458,14 @@ def create_app(queue, secret, gamecp_host, discord_ready, high_items=None):
             return web.json_response({"error": "Unauthorized"}, status=403)
         try:
             data = await request.json()
+            if request.match_info["action"] == "catalog":
+                if gamecp_host != "warden.gamecp.net" or data.get("gamecp_host") != gamecp_host:
+                    raise ValueError("Domain salah")
+                try:
+                    high_event.capture(queue, data["race"], data["fields"])
+                except ValueError as exc:
+                    return web.json_response({"error": str(exc)}, status=400)
+                return web.json_response({"ok": True})
             token = str(UUID(data["claim_token"], version=None))
             if request.match_info["action"] != "take":
                 job_id = data["job_id"]
@@ -458,26 +480,35 @@ def create_app(queue, secret, gamecp_host, discord_ready, high_items=None):
                 return web.json_response({"error": f"Domain GameCP harus {gamecp_host}"}, status=422)
             if package == "high" and data.get("supports_high_choices") is not True:
                 return web.json_response({"error": "Reload GCP Auto Railway 1.4.0 untuk memproses klaim HIGH"}, status=426)
-            job, queued = queue.take(package, token)
+            if package == "high" and (gamecp_host == "warden.gamecp.net" or queue.config("active") or queue.config("draft")):
+                if data.get("event_protocol") != 1:
+                    return web.json_response({"error": "Update extension HIGH ke 1.5.0"}, status=426)
+                stamp = int(time.time())
+                if stamp - (queue.config("pulse") or 0) >= 10:
+                    await asyncio.to_thread(queue.configure, "pulse", stamp)
+                if not queue.config("active"):
+                    return web.json_response({"job": None, "queued": 0})
+            job, queued = await asyncio.to_thread(queue.take, package, token)
             if job and package == "high":
                 job.setdefault("choices", None)
                 if job["choices"] is None:
                     job["selections"] = high_items or {}
             return web.json_response({"job": job, "queued": queued})
         if action == "start":
-            ok = queue.start(package, job_id, token)
+            ok = await asyncio.to_thread(queue.start, package, job_id, token)
             if ok:
                 log.info("GCP Auto mulai %s job_id=%s", package.upper(), job_id)
         else:
             result, detail = data.get("result"), data.get("detail", "")
             if not isinstance(result, str) or result not in (*REACTIONS, "review") or not isinstance(detail, str):
                 return web.json_response({"error": "Invalid result"}, status=400)
-            ok = queue.finish(package, job_id, token, result, detail[:300])
+            ok = await asyncio.to_thread(queue.finish, package, job_id, token, result, detail[:300])
             if ok:
                 log.info("Hasil GCP Auto %s job_id=%s status=%s", package.upper(), job_id, result)
         return web.json_response({"ok": ok}, status=200 if ok else 409)
 
-    app = web.Application(client_max_size=8192)
+    app = web.Application(client_max_size=65536)
+    app.router.add_post("/{package:high}/{action:catalog}", package_queue)
     app.router.add_get("/health", health)
     app.router.add_post("/{package:medium|high}/{action:take|start|result}", package_queue)
     return app
@@ -497,11 +528,14 @@ async def main():
         raise ValueError("GAMECP_HOST harus nama server RZR seperti server.gamecp.net.")
 
     queue = Queue(database_path(), max_claims=max_claims)
+    if gamecp_host == "warden.gamecp.net" and "high" in channels.values():
+        high_event.seed(queue)
     log.info("Bot v%s commit=%s max_claim=%s admin=%s", BOT_VERSION,
         (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "lokal")[:12], max_claims, len(admin_ids))
     async with NicknameBot(queue, channels, admin_ids,
             high_command_name=os.environ.get("DISCORD_HIGH_COMMAND_NAME", "claimhigh"),
             high_command_description=os.environ.get("DISCORD_HIGH_COMMAND_DESCRIPTION", "")) as client:
+        client.warden_event = gamecp_host == "warden.gamecp.net"
         runner = web.AppRunner(create_app(queue, queue_secret, gamecp_host, client.is_ready, high_items), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "5678"))).start()
