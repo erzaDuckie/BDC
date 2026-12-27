@@ -20,7 +20,7 @@ from queue_store import REACTIONS, Queue, database_path
 
 
 log = logging.getLogger(__name__)
-BOT_VERSION = "1.3.1"
+BOT_VERSION = "1.3.3"
 NICK_PREFIX = (
     r"(?:nick[ _-]*name|nick[ _-]+(?:in[ _-]*game|game)|nick|i\.?g\.?n\.?|"
     r"in[ _-]*game[ _-]+name|nama[ _-]+(?:karakter|char(?:acter)?|in[ _-]*game))"
@@ -320,6 +320,17 @@ class NicknameBot(discord.Client):
                 await message.channel.send("**Klaim Paket EVENT · WARDEN**\nIsi nama karakter sesuai GameCP dan pilih item.",
                                            view=high_event.Panel(self))
             return
+        if parts and parts[0].lower() == "!unlockevent" and self.channels[message.channel.id] == "high":
+            if message.author.id in self.admin_ids:
+                nick = parts[1].strip() if len(parts) > 1 else ""
+                if not re.fullmatch(r"[\w][\w.!?-]{0,16}", nick):
+                    await message.channel.send("Gunakan !unlockevent NamaKarakter")
+                    return
+                removed = await asyncio.to_thread(self.queue.unlock_high, nick)
+                log.info("Unlock EVENT admin=%s nick=%s removed=%s", message.author.id, nick, removed)
+                await message.channel.send("Blokir antrean dicabut. Batas WARDEN tetap berlaku." if removed
+                                           else "Karakter ini belum diblokir.")
+            return
         if parts and parts[0].lower() == "!resetclaims":
             if message.author.id in self.admin_ids:
                 await self.handle_claim_reset(message, parts[1].strip() if len(parts) > 1 else "")
@@ -514,9 +525,19 @@ def create_app(queue, secret, gamecp_host, discord_ready, high_items=None):
                 log.info("GCP Auto mulai %s job_id=%s", package.upper(), job_id)
         else:
             result, detail = data.get("result"), data.get("detail", "")
+            if result == "blocked" and isinstance(detail, str):
+                try:
+                    owner = str(UUID(data["worker_id"]))
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    return web.json_response({"error": "Invalid worker ID"}, status=400)
+                ok = await asyncio.to_thread(queue.release_unsubmitted, package, job_id, token, owner, detail[:300])
+                if ok:
+                    log.warning("GameCP tertunda %s job_id=%s kembali ke antrean", package.upper(), job_id)
+                return web.json_response({"ok": ok}, status=200 if ok else 409)
             if not isinstance(result, str) or result not in (*REACTIONS, "review") or not isinstance(detail, str):
                 return web.json_response({"error": "Invalid result"}, status=400)
-            ok = await asyncio.to_thread(queue.finish, package, job_id, token, result, detail[:300])
+            ok = await asyncio.to_thread(queue.finish, package, job_id, token, result, detail[:300],
+                                         data.get("claim_count") if gamecp_host == "warden.gamecp.net" else None)
             if ok:
                 log.info("Hasil GCP Auto %s job_id=%s status=%s", package.upper(), job_id, result)
         return web.json_response({"ok": ok}, status=200 if ok else 409)

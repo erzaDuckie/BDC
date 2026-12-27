@@ -49,6 +49,9 @@ class Queue:
                     reaction_due INTEGER NOT NULL DEFAULT 0,
                     quota_reset INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS high_limits (
+                    nick_key TEXT PRIMARY KEY, event TEXT NOT NULL, maximum INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS high_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS claim_resets (message_id TEXT PRIMARY KEY);
             """)
@@ -124,6 +127,10 @@ class Queue:
                 JOIN messages m ON m.job_id=j.id WHERE package='high' AND user_id=?
                 ORDER BY j.id DESC LIMIT 1""", (str(user),)).fetchone()
 
+    def unlock_high(self, nick):
+        with self.transaction() as db:
+            return db.execute("DELETE FROM high_limits WHERE nick_key=?", (nick.casefold(),)).rowcount
+
     def enqueue(self, package, nick, channel_id, message_id, user_id, *, from_history=False, high_choices=None):
         key = nick.casefold()
         choices_json = json.dumps(high_choices, sort_keys=True) if high_choices is not None else None
@@ -146,6 +153,11 @@ class Queue:
                     db.execute("UPDATE messages SET reaction_due = 0 WHERE id = ?", (message_id,))
                     return existing["job_id"], "reaksi dijadwalkan ulang"
                 return existing["job_id"], "sudah tercatat"
+            if package == "high" and version:
+                limit = db.execute("SELECT maximum FROM high_limits WHERE nick_key=? AND event=?",
+                                   (key, version)).fetchone()
+                if limit:
+                    return None, f"maksimum {limit[0]}/{limit[0]}"
             job = db.execute("""
                 SELECT id, high_choices FROM jobs WHERE package = ? AND nick_key = ?
                     AND state IN ('pending', 'reserved', 'processing', 'review')
@@ -259,10 +271,22 @@ class Queue:
                 AND state = 'processing' AND start_owner IS ?
             """, (package, job_id, token, owner)).fetchone() is not None
 
-    def finish(self, package, job_id, token, result, detail):
+    def release_unsubmitted(self, package, job_id, token, owner, detail):
+        # Only the worker that started this job may attest that no submit took place.
         with self.transaction() as db:
             job = db.execute("""
-                SELECT state, result FROM jobs WHERE package = ? AND id = ? AND claim_token = ?
+                UPDATE jobs SET state='pending', claim_token=NULL, start_owner=NULL,
+                    deadline=NULL, result=NULL, detail=?
+                WHERE id=? AND package=? AND state='processing'
+                    AND claim_token=? AND start_owner=? AND deadline>?
+                RETURNING id
+            """, (detail, job_id, package, token, owner, int(time.time()))).fetchone()
+            return job is not None
+
+    def finish(self, package, job_id, token, result, detail, claim_count=None):
+        with self.transaction() as db:
+            job = db.execute("""
+                SELECT state, result, nick_key, high_choices FROM jobs WHERE package = ? AND id = ? AND claim_token = ?
             """, (package, job_id, token)).fetchone()
             if job is None:
                 return False
@@ -270,6 +294,13 @@ class Queue:
                 return job["result"] == result
             if job["state"] not in ("processing", "review"):
                 return False
+            if package == "high" and result in ("success", "already", "not_req") and isinstance(claim_count, dict):
+                used, maximum = claim_count.get("used"), claim_count.get("maximum")
+                event = json.loads(job["high_choices"] or "{}").get("event")
+                if (event and type(used) is int and type(maximum) is int and 1 <= used == maximum <= 1000000):
+                    db.execute("INSERT OR REPLACE INTO high_limits VALUES (?, ?, ?)",
+                               (job["nick_key"], event, maximum))
+                    detail = f"WARDEN MAX {used}/{maximum}"
             state = "review" if result == "review" else "done"
             db.execute("""
                 UPDATE jobs SET state = ?, result = ?, detail = ?, deadline = NULL WHERE id = ?
